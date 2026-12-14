@@ -1,0 +1,509 @@
+// The Stretch section of the control panel: one card per layer, in the order the layers
+// are applied, followed by a card showing the result of the whole stack.
+
+import { HistogramView } from './histogram-view.js';
+import { button, el } from './fields.js';
+import { openMenu } from './menu.js';
+import { levelsEditor } from './levels-editor.js';
+import { curvesEditor } from './curves-editor.js';
+import { ghsEditor } from './ghs-editor.js';
+import { samplesEditor } from './samples-editor.js';
+import { layerTypes } from '../stretch/types/index.js';
+import { applyToPixel, compileStack, isLuminance } from '../stretch/apply.js';
+import { formatPercent } from '../format.js';
+
+const EDITORS = { levels: levelsEditor, curves: curvesEditor, ghs: ghsEditor, samples: samplesEditor };
+
+// Histogram fills are added together, so where the three channels overlap they sum to grey.
+const CHANNEL_FILLS = ['rgb(150, 30, 30)', 'rgb(30, 150, 30)', 'rgb(30, 30, 150)'];
+const MONO_FILL = 'rgb(170, 170, 170)';
+const LUMINANCE_FILL = 'rgb(150, 150, 150)';
+const CHANNEL_CURVES = ['#e08080', '#80d080', '#8098e8'];
+const CHANNEL_LABELS = ['R', 'G', 'B'];
+const DIMMED = 0.3;
+// How far a fitted histogram reaches either side of the median, in standard deviations
+// (estimated from the MAD).
+const FIT_BELOW = 8;
+const FIT_ABOVE = 12;
+const DRAG_START = 4; // CSS pixels the pointer must travel before a card is picked up
+// An arrow curving back to the left; Redo is its mirror image.
+const UNDO_PATH = 'M6 3.5 2.5 7 6 10.5M2.5 7H9a3.5 3.5 0 0 1 0 7H6.5';
+
+/** A 16 px line icon drawn from one path. */
+function lineIcon(path, mirrored = false) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  if (mirrored) svg.style.transform = 'scaleX(-1)';
+  const line = document.createElementNS(ns, 'path');
+  line.setAttribute('d', path);
+  svg.append(line);
+  return svg;
+}
+
+/** A range that frames data whose bulk lies between `low` and `high`. */
+function fitRange(low, high) {
+  const span = high - low;
+  if (span >= 0.25) return [0, 1];
+  const pad = Math.max(span * 0.25, 1e-9);
+  return [Math.max(0, low - pad), Math.min(1, high + pad)];
+}
+
+/**
+ * The part of a summary worth framing. Stars, bright cores and blank borders put the
+ * extremes of linear data far from the background peak that the controls work on, so stay
+ * near the peak.
+ */
+function bulk(summary) {
+  const sigma = 1.4826 * summary.mad;
+  if (!(sigma > 0)) return [summary.low, summary.high];
+  return [
+    Math.max(summary.low, summary.median - FIT_BELOW * sigma),
+    Math.min(summary.high, summary.median + FIT_ABOVE * sigma),
+  ];
+}
+
+export class LayerPanel {
+  /**
+   * @param {HTMLElement} root
+   * @param {{ stack, pipeline, history, overlay, sync: () => void, actions: { saveStack, loadStack } }} context
+   *   `sync` brings the pipeline up to date with the stack immediately, for code that needs
+   *   to read from it. `overlay` shows the samples of a sample-stretch layer on the image.
+   */
+  constructor(root, { stack, pipeline, history, overlay, sync, actions }) {
+    this.stack = stack;
+    this.pipeline = pipeline;
+    this.history = history;
+    this.overlay = overlay;
+    this.sync = sync;
+    this.activeSamples = null; // id of the layer whose samples are on the image
+    this.cards = new Map(); // layer id → card
+    this.ready = false;
+    this.truncated = false;
+
+    const icon = (label, title, onclick, props = {}) => el('button', {
+      type: 'button', class: 'icon-button', textContent: label, title, 'aria-label': title,
+      disabled: true, onclick, ...props,
+    });
+    this.undoButton = icon('', 'Undo', () => history.undo());
+    this.undoButton.append(lineIcon(UNDO_PATH));
+    this.redoButton = icon('', 'Redo', () => history.redo());
+    this.redoButton.append(lineIcon(UNDO_PATH, true));
+    this.moreButton = icon('⋯', 'Stack actions', () => openMenu(this.moreButton, [
+      { label: 'Save stack…', action: actions.saveStack, disabled: stack.layers.length === 0 },
+      { label: 'Load stack…', action: actions.loadStack },
+      { separator: true },
+      { label: 'Remove all layers', action: () => stack.clear(), disabled: stack.layers.length === 0 },
+    ]), { 'aria-haspopup': 'menu' });
+    this.addButton = button('Add layer', () => this.openAddMenu(), {
+      disabled: true, 'aria-haspopup': 'menu',
+    });
+    this.list = el('div', { class: 'layers' });
+    this.empty = el('p', {
+      class: 'placeholder', hidden: true, textContent: 'No layers: the image is shown as it is.',
+    });
+    this.result = this.createResult();
+    root.append(
+      el('div', { class: 'section-header' },
+        el('h2', { textContent: 'Stretch' }),
+        el('div', { class: 'section-tools' },
+          this.undoButton, this.redoButton, this.moreButton, this.addButton)),
+      this.list, this.empty, this.result.element);
+  }
+
+  // --- Reading the pipeline -----------------------------------------------
+
+  /**
+   * Histogram source for the data entering the layer at `index()`. `layer`, if given, is the
+   * layer whose card it is for: the channels it does not edit are dimmed, and when it works
+   * on luminance the luminance is shown over them.
+   */
+  sourceAt(index, layer = null) {
+    const { pipeline } = this;
+    const onLuminance = () => !!layer && pipeline.isLuminance(index());
+    return {
+      histograms: (lo, hi, bins) => {
+        const k = index();
+        const luminance = onLuminance();
+        const series = Array.from({ length: pipeline.channels }, (_, c) => ({
+          counts: pipeline.histogram(k, c, lo, hi, bins),
+          color: pipeline.channels === 1 ? MONO_FILL : CHANNEL_FILLS[c],
+          alpha: !layer || (!luminance && (layer.linked || c === layer.channel)) ? 1 : DIMMED,
+        }));
+        if (luminance) {
+          series.push({ counts: pipeline.luminanceHistogram(k, lo, hi, bins), color: LUMINANCE_FILL });
+        }
+        return series;
+      },
+      fit: () => {
+        if (onLuminance()) return fitRange(...bulk(pipeline.luminanceSummary(index())));
+        let low = Infinity;
+        let high = -Infinity;
+        for (let c = 0; c < pipeline.channels; c++) {
+          const [from, to] = bulk(pipeline.summary(index(), c));
+          low = Math.min(low, from);
+          high = Math.max(high, to);
+        }
+        return fitRange(low, high);
+      },
+    };
+  }
+
+  /** Statistics of the data entering layer `index`, combined over `channels`. */
+  summaryAt(index, channels) {
+    this.sync();
+    const summaries = channels.map((c) => this.pipeline.summary(index, c));
+    const mean = (key) => summaries.reduce((sum, s) => sum + s[key], 0) / summaries.length;
+    return {
+      median: mean('median'),
+      mad: mean('mad'),
+      min: Math.min(...summaries.map((s) => s.min)),
+      max: Math.max(...summaries.map((s) => s.max)),
+    };
+  }
+
+  /** Statistics of what the layer's curve is applied to: its channels, or the luminance. */
+  inputSummary(layer) {
+    this.sync();
+    const index = this.stack.indexOf(layer.id);
+    if (this.pipeline.isLuminance(index)) return this.pipeline.luminanceSummary(index);
+    return this.summaryAt(index, layer.linked ? this.allChannels() : [layer.channel]);
+  }
+
+  allChannels() {
+    return Array.from({ length: this.pipeline.channels }, (_, c) => c);
+  }
+
+  // --- Layers ---------------------------------------------------------------
+
+  openAddMenu() {
+    openMenu(this.addButton, Object.values(layerTypes).map((type) => ({
+      label: type.name,
+      action: () => {
+        // A new layer goes last, so its input is the current output of the stack.
+        const summary = this.summaryAt(this.stack.layers.length, this.allChannels());
+        this.stack.add(type.id, type.defaults(summary));
+      },
+    })));
+  }
+
+  createCard(layer) {
+    const { stack } = this;
+    const type = layerTypes[layer.type];
+    const ctx = {
+      layer,
+      pipeline: this.pipeline,
+      params: () => stack.editedParams(layer),
+      setParams: (patch) => stack.setParams(layer.id, patch),
+      curve: () => type.compile(stack.editedParams(layer)),
+      inputSummary: () => this.inputSummary(layer),
+      source: this.sourceAt(() => stack.indexOf(layer.id), layer),
+      channels: () => stack.channels,
+      index: () => stack.indexOf(layer.id),
+      sync: () => this.sync(),
+      fitRange: (summary) => fitRange(...bulk(summary)),
+      /** Show this layer's samples on the image. */
+      activate: () => {
+        this.activeSamples = layer.id;
+        this.syncOverlay();
+      },
+      /** How many of the layers above this one are applied. */
+      layersAbove: () => stack.layers.slice(0, stack.indexOf(layer.id)).filter((other) => other.enabled).length,
+      /** Put this layer first and switch every other layer off, so that it sees the image as loaded. */
+      useOnOriginal: () => {
+        stack.moveTo(layer.id, 0);
+        for (const other of stack.layers) if (other !== layer && other.enabled) stack.setEnabled(other.id, false);
+      },
+    };
+    const editor = EDITORS[layer.type](ctx);
+    if (editor.overlayTarget) this.activeSamples = layer.id;
+
+    const card = { editor };
+    const grip = el('span', {
+      class: 'drag-handle',
+      title: 'Drag to change the order',
+      'aria-hidden': 'true',
+      onpointerdown: (event) => this.startReorder(card, layer, event),
+    });
+    const enabled = el('input', {
+      type: 'checkbox',
+      title: 'Apply this layer',
+      'aria-label': `Apply ${type.name} layer`,
+      onchange: () => stack.setEnabled(layer.id, enabled.checked),
+    });
+    const title = el('button', {
+      type: 'button',
+      class: 'layer-title',
+      title: type.name,
+      onclick: () => stack.setCollapsed(layer.id, !layer.collapsed),
+    },
+    el('span', { class: 'chevron', 'aria-hidden': 'true' }),
+    el('span', { class: 'layer-name', textContent: type.label ?? type.name }));
+
+    const channelButtons = [];
+    if (stack.channels === 3) {
+      const options = type.modes
+        ? [['all', 'RGB', 'Stretch every channel alike']]
+        : [['all', 'RGB', 'One setting for all channels. If the channels differ, '
+          + 'this keeps the settings of the channel shown.']];
+      if (!type.modes) CHANNEL_LABELS.forEach((label, c) => options.push([c, label, `Give ${label} its own settings`]));
+      options.push(['luminance', 'L', 'Apply to luminance and keep each pixel’s colour: '
+        + 'all three channels are scaled alike']);
+      if (type.modes?.includes('colours')) {
+        options.push(['colours', 'Colours', 'Give chosen colours of nebulosity a stretch of their own']);
+      }
+      for (const [value, label, hint] of options) {
+        channelButtons.push(el('button', {
+          type: 'button',
+          textContent: label,
+          title: hint,
+          onclick: () => stack.setChannel(layer.id, value),
+        }));
+        channelButtons.at(-1).value = String(value);
+      }
+    }
+    const more = el('button', {
+      type: 'button', class: 'icon-button', textContent: '⋯', title: 'More',
+      'aria-label': 'More layer actions', 'aria-haspopup': 'menu',
+      onclick: () => {
+        const index = stack.indexOf(layer.id);
+        const items = [
+          { label: 'Move up', action: () => stack.move(layer.id, -1), disabled: index === 0 },
+          { label: 'Move down', action: () => stack.move(layer.id, 1), disabled: index === stack.layers.length - 1 },
+          { label: 'Duplicate', action: () => stack.duplicate(layer.id) },
+        ];
+        if (isLuminance(layer, stack.channels)) {
+          items.push(
+            { separator: true },
+            {
+              label: 'Luminance weighted for the eye (Rec. 709)',
+              checked: layer.weights === 'rec709',
+              action: () => stack.setWeights(layer.id, 'rec709'),
+            },
+            {
+              label: 'Luminance as the mean of R, G and B',
+              checked: layer.weights === 'equal',
+              action: () => stack.setWeights(layer.id, 'equal'),
+            });
+        }
+        items.push({ separator: true }, { label: 'Delete', action: () => stack.remove(layer.id) });
+        openMenu(more, items);
+      },
+    });
+
+    const body = el('div', { class: 'layer-body' }, editor.element);
+    card.element = el('article', { class: 'layer' },
+      el('header', { class: 'layer-header' },
+        grip, enabled, title,
+        channelButtons.length
+          ? el('div', { class: 'channel-select', role: 'group', 'aria-label': 'Channels' }, ...channelButtons)
+          : null,
+        more),
+      body);
+    /** Bring the header in line with the layer's state. */
+    card.update = () => {
+      enabled.checked = layer.enabled;
+      card.element.classList.toggle('disabled', !layer.enabled);
+      card.element.classList.toggle('collapsed', layer.collapsed);
+      title.setAttribute('aria-expanded', !layer.collapsed);
+      const active = layer.mode !== 'rgb' ? layer.mode : layer.linked ? 'all' : String(layer.channel);
+      for (const option of channelButtons) option.setAttribute('aria-pressed', option.value === active);
+    };
+    return card;
+  }
+
+  /**
+   * Drag a card by its handle to a new place in the list. While it is held every card
+   * shrinks to its header, so that the whole stack is within reach.
+   */
+  startReorder(card, layer, event) {
+    if (event.button !== 0 || this.stack.layers.length < 2) return;
+    event.preventDefault();
+    const { list, stack } = this;
+    const handle = event.currentTarget;
+    const scroller = list.closest('.panel') ?? document.scrollingElement;
+    const startY = event.clientY;
+    let drag = null; // set once the pointer has moved far enough to pick the card up
+
+    const pickUp = () => {
+      // Shrinking the cards moves this one: scroll so that it stays under the pointer, and
+      // make up in its offset whatever scrolling could not.
+      const before = card.element.getBoundingClientRect().top;
+      list.classList.add('sorting');
+      scroller.scrollTop += card.element.getBoundingClientRect().top - before;
+      const items = [...list.children];
+      const tops = items.map((item) => item.getBoundingClientRect().top);
+      const from = items.indexOf(card.element);
+      card.element.classList.add('dragging');
+      drag = {
+        items,
+        from,
+        target: from,
+        pitch: items.length > 1 ? tops[1] - tops[0] : 0,
+        offset: before - tops[from],
+      };
+    };
+
+    const move = (clientY) => {
+      const { items, from, pitch } = drag;
+      const shift = clientY - startY + drag.offset;
+      drag.target = Math.min(items.length - 1, Math.max(0, from + Math.round(shift / pitch)));
+      card.element.style.transform = `translateY(${shift}px)`;
+      items.forEach((item, index) => {
+        if (index === from) return;
+        // The cards between the old place and the new one step aside.
+        let step = 0;
+        if (index > from && index <= drag.target) step = -pitch;
+        else if (index < from && index >= drag.target) step = pitch;
+        item.style.transform = step ? `translateY(${step}px)` : '';
+      });
+    };
+
+    const finish = (commit) => {
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      handle.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('keydown', onKey, true);
+      if (!drag) return;
+      for (const item of drag.items) item.style.transform = '';
+      card.element.classList.remove('dragging');
+      list.classList.remove('sorting');
+      if (commit && drag.target !== drag.from) stack.moveTo(layer.id, drag.target);
+      this.sync();
+      card.element.scrollIntoView({ block: 'nearest' });
+    };
+    const onMove = (moveEvent) => {
+      if (!drag && Math.abs(moveEvent.clientY - startY) >= DRAG_START) pickUp();
+      if (drag) move(moveEvent.clientY);
+    };
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+    const onKey = (keyEvent) => {
+      if (keyEvent.key !== 'Escape') return;
+      keyEvent.preventDefault();
+      keyEvent.stopPropagation();
+      finish(false);
+    };
+    handle.setPointerCapture(event.pointerId);
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onCancel);
+    window.addEventListener('keydown', onKey, true);
+  }
+
+  createResult() {
+    const { pipeline, stack } = this;
+    const output = new HistogramView({ height: 80, mode: 'full' });
+    output.source = this.sourceAt(() => pipeline.stages.length);
+    const transfer = new HistogramView({ height: 110 });
+    transfer.source = this.sourceAt(() => 0);
+    const clipping = el('p', { class: 'result-note' });
+    const warning = el('p', { class: 'result-note warning-note', hidden: true });
+    const transferTitle = el('h3');
+    const element = el('article', { class: 'layer result', hidden: true },
+      el('header', { class: 'layer-header' }, el('span', { class: 'layer-title', textContent: 'Result' })),
+      el('div', { class: 'layer-body' },
+        el('h3', { textContent: 'Output histogram' }), output.element, clipping, warning,
+        transferTitle, transfer.element));
+
+    return {
+      element,
+      refresh: () => {
+        const channels = pipeline.channels;
+        // What the whole stack does to a neutral pixel of each brightness. With a luminance
+        // layer the result for other pixels also depends on their colour.
+        const ops = compileStack(stack.layers, channels);
+        const results = new Map();
+        const at = (x) => {
+          let result = results.get(x);
+          if (!result) results.set(x, result = applyToPixel(ops, new Array(channels).fill(x)));
+          return result;
+        };
+        // One neutral curve if every channel gets the same treatment, else one per channel.
+        const alike = ops.every((op) => op.kind === 'luminance'
+          || (op.kind === 'channels' && op.fns.every((fn) => fn === op.fns[0])));
+        transfer.curve = alike
+          ? (x) => at(x)[0]
+          : this.allChannels().map((c) => ({ fn: (x) => at(x)[c], color: CHANNEL_CURVES[c] }));
+        transferTitle.textContent = ops.some((op) => op.kind !== 'channels')
+          ? 'Combined curve for a neutral pixel, over the original histogram'
+          : 'Combined curve over the original histogram';
+
+        const clipped = this.allChannels().map((c) => pipeline.clipping(c));
+        const worst = (key) => Math.max(...clipped.map((c) => c[key]));
+        clipping.textContent =
+          `Clipped to black ${formatPercent(worst('black'))} · to white ${formatPercent(worst('white'))}`;
+        warning.hidden = !this.truncated;
+        warning.textContent = this.truncated
+          ? 'There are more luminance and colour layers than this graphics card can show: the '
+            + 'last layers are missing from the picture. The histograms and exported images include them.'
+          : '';
+        output.draw();
+        transfer.draw();
+      },
+    };
+  }
+
+  // --- Updating -------------------------------------------------------------
+
+  /** Called when an image has been loaded and the pipeline is ready to be read. */
+  setReady(ready) {
+    this.ready = ready;
+    this.addButton.disabled = !ready;
+    this.moreButton.disabled = !ready;
+    this.result.element.hidden = !ready;
+    this.updateHistory();
+  }
+
+  /** Bring the undo and redo buttons in line with the history. */
+  updateHistory() {
+    this.undoButton.disabled = !this.ready || !this.history.canUndo;
+    this.redoButton.disabled = !this.ready || !this.history.canRedo;
+  }
+
+  /**
+   * Reflect a change to the stack. Layers from index `from` have new output; `structural`
+   * means layers were added, removed, reordered or had their state changed. `truncated`
+   * says that the viewer could not take the whole stack.
+   */
+  update(from, structural, truncated = false) {
+    const { layers } = this.stack;
+    this.truncated = truncated;
+    if (structural) {
+      const live = new Set(layers.map((layer) => layer.id));
+      for (const [id, card] of this.cards) {
+        if (!live.has(id)) {
+          card.element.remove();
+          this.cards.delete(id);
+        }
+      }
+      layers.forEach((layer, index) => {
+        let card = this.cards.get(layer.id);
+        if (!card) this.cards.set(layer.id, card = this.createCard(layer));
+        if (this.list.children[index] !== card.element) {
+          this.list.insertBefore(card.element, this.list.children[index] ?? null);
+        }
+        card.update();
+      });
+      this.empty.hidden = !this.ready || layers.length > 0;
+    }
+    // A layer's own controls change with its parameters; later layers see new input.
+    layers.forEach((layer, index) => {
+      if ((structural || index >= from) && !layer.collapsed) this.cards.get(layer.id)?.editor.refresh();
+    });
+    if (this.ready) this.result.refresh();
+    this.syncOverlay();
+    this.updateHistory();
+  }
+
+  /**
+   * Show on the image the samples of the sample-stretch layer last worked on, if its card
+   * is open, or failing that of the last such layer whose card is.
+   */
+  syncOverlay() {
+    const open = this.stack.layers.filter((layer) => !layer.collapsed && this.cards.get(layer.id)?.editor.overlayTarget);
+    const layer = open.find((candidate) => candidate.id === this.activeSamples) ?? open.at(-1);
+    this.overlay?.setTarget(this.ready && layer ? this.cards.get(layer.id).editor.overlayTarget : null);
+  }
+}

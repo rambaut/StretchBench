@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StretchBench</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app">
+    <main class="workspace">
+      <header class="toolbar">
+        <button id="open-button" class="button" type="button">Open…</button>
+        <input id="file-input" type="file" accept=".fit,.fits,.fts,.xisf" hidden>
+        <button id="export-button" class="button" type="button" aria-haspopup="menu" title="Save the stretched image" disabled>Export…</button>
+        <input id="stack-input" type="file" accept=".json,application/json" hidden>
+        <span id="file-name" class="file-name"></span>
+        <div class="zoom-group" role="group" aria-label="Zoom">
+          <button id="zoom-out" class="button square" type="button" title="Zoom out (−)" aria-label="Zoom out" disabled>−</button>
+          <output id="zoom-level" class="zoom-level" aria-label="Zoom level"></output>
+          <button id="zoom-in" class="button square" type="button" title="Zoom in (+)" aria-label="Zoom in" disabled>+</button>
+          <button id="zoom-fit" class="button" type="button" title="Fit to window (0)" disabled>Fit</button>
+          <button id="zoom-actual" class="button" type="button" title="One image pixel per screen pixel (1)" disabled>1:1</button>
+        </div>
+      </header>
+
+      <section id="viewport" class="viewport">
+        <canvas id="canvas"></canvas>
+        <div id="empty-state" class="empty-state">
+          <p class="empty-title">Open a linear image</p>
+          <p>Drop a FITS or XISF file here, or choose Open…</p>
+          <p>A saved stack (.json) can be dropped on an open image.</p>
+          <p id="file-protocol-note" class="warning" hidden>
+            This page must be served over HTTP to work. In this folder, run
+            <code>python3 -m http.server</code> and open <code>http://localhost:8000</code>.
+          </p>
+        </div>
+        <div id="loading" class="loading" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <p id="loading-message" role="status"></p>
+        </div>
+        <div class="drop-target" aria-hidden="true">Drop to open</div>
+        <p id="error" class="error" role="alert" title="Dismiss" hidden></p>
+      </section>
+
+      <footer class="statusbar">
+        <span id="cursor-readout" class="readout"></span>
+        <span id="image-summary"></span>
+      </footer>
+    </main>
+
+    <aside class="panel" aria-label="Controls">
+      <h1>StretchBench</h1>
+
+      <details class="section" open>
+        <summary><h2>Image</h2></summary>
+        <dl id="image-info" class="info">
+          <dd class="placeholder">No image loaded</dd>
+        </dl>
+      </details>
+
+      <section id="stretch" class="section"></section>
+
+      <details id="stats-section" class="section" hidden>
+        <summary><h2>Statistics</h2></summary>
+        <table id="stats-table" class="stats"></table>
+      </details>
+    </aside>
+  </div>
+
+  <script>
+    // Module scripts and workers do not load from file:// URLs.
+    if (location.protocol === 'file:') {
+      document.getElementById('file-protocol-note').hidden = false;
+    }
+  </script>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
