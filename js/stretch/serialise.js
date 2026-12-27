@@ -1,19 +1,19 @@
 // Saving a stack to a file and reading one back.
 //
 // The file is JSON:
-//   { app: 'StretchBench', kind: 'stretch-stack', version: 2,
+//   { app: 'StretchBench', kind: 'stretch-stack', version: 3,
 //     image: { name, channels },            // what it was made on, for information
 //     layers: [{ type, enabled, mode, weights, linked, params }] }
 // `params` holds one object when the layer is linked, else one per channel. Version 2
 // added the Sample stretch layer, whose samples are positions in pixels of the image the
-// stack was made on.
+// stack was made on. Version 3 added the Mask layer.
 
 import { layerTypes } from './types/index.js';
 import { LUMINANCE_WEIGHTS } from './apply.js';
 
 const APP = 'StretchBench';
 const KIND = 'stretch-stack';
-const VERSION = 2;
+const VERSION = 3;
 
 /** The stack as a plain object ready for JSON.stringify. */
 export function serialiseStack(stack, imageName = '') {

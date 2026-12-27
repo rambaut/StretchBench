@@ -8,11 +8,15 @@ import { levelsEditor } from './levels-editor.js';
 import { curvesEditor } from './curves-editor.js';
 import { ghsEditor } from './ghs-editor.js';
 import { samplesEditor } from './samples-editor.js';
+import { maskEditor } from './mask-editor.js';
 import { layerTypes } from '../stretch/types/index.js';
 import { applyToPixel, compileStack, isLuminance } from '../stretch/apply.js';
+import { MAX_MASK_TEXTURES } from '../stretch/pipeline.js';
 import { formatPercent } from '../format.js';
 
-const EDITORS = { levels: levelsEditor, curves: curvesEditor, ghs: ghsEditor, samples: samplesEditor };
+const EDITORS = {
+  levels: levelsEditor, curves: curvesEditor, ghs: ghsEditor, samples: samplesEditor, mask: maskEditor,
+};
 
 // Histogram fills are added together, so where the three channels overlap they sum to grey.
 const CHANNEL_FILLS = ['rgb(150, 30, 30)', 'rgb(30, 150, 30)', 'rgb(30, 30, 150)'];
@@ -67,20 +71,25 @@ function bulk(summary) {
 export class LayerPanel {
   /**
    * @param {HTMLElement} root
-   * @param {{ stack, pipeline, history, overlay, sync: () => void, actions: { saveStack, loadStack } }} context
+   * @param {{ stack, pipeline, history, overlay, sync: () => void, showMask: (layer) => void, actions: { saveStack, loadStack } }} context
    *   `sync` brings the pipeline up to date with the stack immediately, for code that needs
    *   to read from it. `overlay` shows the samples of a sample-stretch layer on the image.
+   *   `showMask` puts the mask of a mask layer on the screen in place of the picture, or
+   *   (given null) the picture back.
    */
-  constructor(root, { stack, pipeline, history, overlay, sync, actions }) {
+  constructor(root, { stack, pipeline, history, overlay, sync, showMask = () => {}, actions }) {
     this.stack = stack;
     this.pipeline = pipeline;
     this.history = history;
     this.overlay = overlay;
     this.sync = sync;
+    this.onShowMask = showMask;
+    this.shownMask = null; // id of the mask layer whose mask is on the screen
     this.activeSamples = null; // id of the layer whose samples are on the image
     this.cards = new Map(); // layer id → card
     this.ready = false;
     this.truncated = false;
+    this.unblurred = false;
 
     const icon = (label, title, onclick, props = {}) => el('button', {
       type: 'button', class: 'icon-button', textContent: label, title, 'aria-label': title,
@@ -117,11 +126,11 @@ export class LayerPanel {
   /**
    * Histogram source for the data entering the layer at `index()`. `layer`, if given, is the
    * layer whose card it is for: the channels it does not edit are dimmed, and when it works
-   * on luminance the luminance is shown over them.
+   * on luminance (or, a mask, reads it) the luminance is shown over them.
    */
   sourceAt(index, layer = null) {
     const { pipeline } = this;
-    const onLuminance = () => !!layer && pipeline.isLuminance(index());
+    const onLuminance = () => !!layer && pipeline.hasLuminance(index());
     return {
       histograms: (lo, hi, bins) => {
         const k = index();
@@ -167,7 +176,7 @@ export class LayerPanel {
   inputSummary(layer) {
     this.sync();
     const index = this.stack.indexOf(layer.id);
-    if (this.pipeline.isLuminance(index)) return this.pipeline.luminanceSummary(index);
+    if (this.pipeline.hasLuminance(index)) return this.pipeline.luminanceSummary(index);
     return this.summaryAt(index, layer.linked ? this.allChannels() : [layer.channel]);
   }
 
@@ -198,6 +207,15 @@ export class LayerPanel {
       setParams: (patch) => stack.setParams(layer.id, patch),
       curve: () => type.compile(stack.editedParams(layer)),
       inputSummary: () => this.inputSummary(layer),
+      /** Statistics of all the channels entering the layer taken together, and of each alone. */
+      combinedSummary: () => this.summaryAt(stack.indexOf(layer.id), this.allChannels()),
+      channelSummaries: () => this.allChannels().map((c) => this.summaryAt(stack.indexOf(layer.id), [c])),
+      /** One setting for every channel, or one for each, as a single step. */
+      setLinkedParams: (patch) => {
+        stack.setChannel(layer.id, 'all');
+        stack.setParams(layer.id, patch);
+      },
+      setEachParams: (patches) => stack.setEachParams(layer.id, patches),
       source: this.sourceAt(() => stack.indexOf(layer.id), layer),
       channels: () => stack.channels,
       index: () => stack.indexOf(layer.id),
@@ -215,6 +233,13 @@ export class LayerPanel {
         stack.moveTo(layer.id, 0);
         for (const other of stack.layers) if (other !== layer && other.enabled) stack.setEnabled(other.id, false);
       },
+      /** Whether this layer is applied through a mask set by a layer above. */
+      isMasked: () => this.pipeline.isMasked(stack.indexOf(layer.id)),
+      /** How many layers come after this one. */
+      layersBelow: () => stack.layers.length - 1 - stack.indexOf(layer.id),
+      /** Put this (mask) layer's mask on the screen in place of the picture, or take it off. */
+      showMask: (on) => this.showMask(on ? layer : null),
+      maskShown: () => this.shownMask === layer.id,
     };
     const editor = EDITORS[layer.type](ctx);
     if (editor.overlayTarget) this.activeSamples = layer.id;
@@ -248,12 +273,15 @@ export class LayerPanel {
         : [['all', 'RGB', 'One setting for all channels. If the channels differ, '
           + 'this keeps the settings of the channel shown.']];
       if (!type.modes) CHANNEL_LABELS.forEach((label, c) => options.push([c, label, `Give ${label} its own settings`]));
-      options.push(['luminance', 'L', 'Apply to luminance and keep each pixel’s colour: '
-        + 'all three channels are scaled alike']);
+      if (!type.modes || type.modes.includes('luminance')) {
+        options.push(['luminance', 'L', 'Apply to luminance and keep each pixel’s colour: '
+          + 'all three channels are scaled alike']);
+      }
       if (type.modes?.includes('colours')) {
         options.push(['colours', 'Colours', 'Give chosen colours of nebulosity a stretch of their own']);
       }
-      for (const [value, label, hint] of options) {
+      // A type with a single way of working has nothing to choose between.
+      for (const [value, label, hint] of options.length > 1 ? options : []) {
         channelButtons.push(el('button', {
           type: 'button',
           textContent: label,
@@ -273,7 +301,7 @@ export class LayerPanel {
           { label: 'Move down', action: () => stack.move(layer.id, 1), disabled: index === stack.layers.length - 1 },
           { label: 'Duplicate', action: () => stack.duplicate(layer.id) },
         ];
-        if (isLuminance(layer, stack.channels)) {
+        if (isLuminance(layer, stack.channels) || (type.readsLuminance && stack.channels === 3)) {
           items.push(
             { separator: true },
             {
@@ -293,14 +321,23 @@ export class LayerPanel {
     });
 
     const body = el('div', { class: 'layer-body' }, editor.element);
-    card.element = el('article', { class: 'layer' },
+    const maskedTag = el('span', {
+      class: 'masked-tag', textContent: 'masked', hidden: true,
+      title: 'This layer acts only where the Mask layer above it selects',
+    });
+    card.element = el('article', { class: `layer type-${layer.type}` },
       el('header', { class: 'layer-header' },
-        grip, enabled, title,
+        grip, enabled, title, maskedTag,
         channelButtons.length
           ? el('div', { class: 'channel-select', role: 'group', 'aria-label': 'Channels' }, ...channelButtons)
           : null,
         more),
       body);
+    /** Mark the card as that of a layer applied through a mask, or not. */
+    card.setMasked = (masked) => {
+      card.element.classList.toggle('masked', masked);
+      maskedTag.hidden = !masked;
+    };
     /** Bring the header in line with the layer's state. */
     card.update = () => {
       enabled.checked = layer.enabled;
@@ -421,24 +458,36 @@ export class LayerPanel {
           return result;
         };
         // One neutral curve if every channel gets the same treatment, else one per channel.
-        const alike = ops.every((op) => op.kind === 'luminance'
+        const alike = ops.every((op) => op.kind === 'luminance' || op.kind === 'mask'
           || (op.kind === 'channels' && op.fns.every((fn) => fn === op.fns[0])));
         transfer.curve = alike
           ? (x) => at(x)[0]
           : this.allChannels().map((c) => ({ fn: (x) => at(x)[c], color: CHANNEL_CURVES[c] }));
-        transferTitle.textContent = ops.some((op) => op.kind !== 'channels')
-          ? 'Combined curve for a neutral pixel, over the original histogram'
-          : 'Combined curve over the original histogram';
+        // A mask's weight for the pixel is its selection: what a blur makes of that
+        // depends on the pixel's surroundings.
+        if (ops.some((op) => op.kind === 'mask' && !op.all)) {
+          transferTitle.textContent = 'Combined curve for a neutral pixel (masks without their blur), over the original histogram';
+        } else if (ops.some((op) => op.kind !== 'channels' && op.kind !== 'mask')) {
+          transferTitle.textContent = 'Combined curve for a neutral pixel, over the original histogram';
+        } else {
+          transferTitle.textContent = 'Combined curve over the original histogram';
+        }
 
         const clipped = this.allChannels().map((c) => pipeline.clipping(c));
         const worst = (key) => Math.max(...clipped.map((c) => c[key]));
         clipping.textContent =
           `Clipped to black ${formatPercent(worst('black'))} · to white ${formatPercent(worst('white'))}`;
-        warning.hidden = !this.truncated;
-        warning.textContent = this.truncated
-          ? 'There are more luminance and colour layers than this graphics card can show: the '
-            + 'last layers are missing from the picture. The histograms and exported images include them.'
-          : '';
+        warning.hidden = !this.truncated && !this.unblurred;
+        if (this.truncated) {
+          warning.textContent = 'There are more luminance, colour and mask layers than this graphics card can '
+            + 'show: the last layers are missing from the picture. Exported images include them.';
+        } else if (this.unblurred === 'crowded') {
+          warning.textContent = `Only ${MAX_MASK_TEXTURES} blurred masks can be shown at once: the picture and the `
+            + 'histograms use the ones further down without their blur. Exported images have it.';
+        } else if (this.unblurred) {
+          warning.textContent = 'This graphics card cannot blur a mask, so the picture and the histograms '
+            + 'use masks without their blur. Exported images have it.';
+        }
         output.draw();
         transfer.draw();
       },
@@ -463,13 +512,35 @@ export class LayerPanel {
   }
 
   /**
+   * Put the mask of a mask layer on the screen in place of the picture, or (null) take it
+   * off. Returns whether that changed anything.
+   */
+  showMask(layer) {
+    const previous = this.shownMask;
+    const id = layer ? layer.id : null;
+    if (previous === id) return false;
+    this.shownMask = id;
+    this.onShowMask(layer);
+    for (const changed of [previous, id]) {
+      const card = this.cards.get(changed);
+      if (card && !this.stack.layers.find((other) => other.id === changed)?.collapsed) card.editor.refresh();
+    }
+    return true;
+  }
+
+  /**
    * Reflect a change to the stack. Layers from index `from` have new output; `structural`
    * means layers were added, removed, reordered or had their state changed. `truncated`
-   * says that the viewer could not take the whole stack.
+   * says that the viewer could not take the whole stack, and `unblurred` that a mask's
+   * blur could not be built, and why ('crowded' or 'unable'; see Pipeline.program).
    */
-  update(from, structural, truncated = false) {
+  update(from, structural, { truncated = false, unblurred = false } = {}) {
     const { layers } = this.stack;
     this.truncated = truncated;
+    this.unblurred = unblurred;
+    // A mask stays on the screen only while its layer is there, applied, and open.
+    const shown = layers.find((layer) => layer.id === this.shownMask);
+    if (this.shownMask !== null && (!shown || !shown.enabled || shown.collapsed)) this.showMask(null);
     if (structural) {
       const live = new Set(layers.map((layer) => layer.id));
       for (const [id, card] of this.cards) {
@@ -490,7 +561,9 @@ export class LayerPanel {
     }
     // A layer's own controls change with its parameters; later layers see new input.
     layers.forEach((layer, index) => {
-      if ((structural || index >= from) && !layer.collapsed) this.cards.get(layer.id)?.editor.refresh();
+      const card = this.cards.get(layer.id);
+      card?.setMasked(layer.enabled && layer.type !== 'mask' && this.pipeline.isMasked(index));
+      if ((structural || index >= from) && !layer.collapsed) card?.editor.refresh();
     });
     if (this.ready) this.result.refresh();
     this.syncOverlay();

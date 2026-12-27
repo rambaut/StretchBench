@@ -3,7 +3,7 @@
 // This is the definition of what a stack does. The pipeline's tables and the fragment
 // shader reproduce it for display; exporting an image uses it directly.
 //
-// A layer does one of three things, described by an operation:
+// A layer does one of four things, described by an operation:
 //   channels   { fns }: each channel goes through its own curve (the same curve for all
 //              when the layer is linked);
 //   luminance  { fn, weights }: the curve is applied to the pixel's luminance and all three
@@ -13,12 +13,23 @@
 //   mix        { matrixIn, offsetIn, fns, matrixOut, offsetOut }: the pixel is re-expressed
 //              as three components (matrixIn · rgb + offsetIn), each component goes through
 //              its own curve, and the results are turned back into a pixel
-//              (matrixOut · values + offsetOut). Matrices are 3 × 3 in row order.
+//              (matrixOut · values + offsetOut). Matrices are 3 × 3 in row order;
+//   mask       { select, sigma, all, … }: nothing happens to the pixel, but the layers that
+//              follow are applied through a mask (see mask.js) until the next mask
+//              operation: each leaves a pixel of weight 0 alone and otherwise gives
+//              old + weight × (new − old). The weight is `select` of the pixel as it is
+//              now, blurred across the picture if `sigma` is not 0; `all` says that every
+//              pixel is selected in full, which is no mask at all.
 // Values are clamped to [0, 1] on the way in and after every layer, and so are the
 // components of a mix on their way into its curves.
+//
+// A blurred mask is the one thing here that depends on a pixel's neighbours. Wherever
+// pixels are handled a few at a time, the weights that such masks give them have to be
+// supplied (`blurred` below); buildMasks works them out for a whole image.
 
 import { layerTypes } from './types/index.js';
 import { LUMINANCE_WEIGHTS, weightsOf } from './weights.js';
+import { blurMask, maskRows, selectInto } from './mask.js';
 
 export { LUMINANCE_WEIGHTS, weightsOf };
 
@@ -57,15 +68,41 @@ export function compileStack(layers, channels) {
   return ops;
 }
 
-/** Apply the operations in place to `n` pixels held as one Float64Array per channel. */
-export function applyOps(ops, planes, n) {
+/** Whether an operation is a mask that is blurred, whose weights depend on other pixels. */
+export const isBlurredMask = (op) => op.kind === 'mask' && !op.all && op.sigma > 0;
+
+/** The blurred masks among the operations, in order. */
+export const blurredMasks = (ops) => ops.filter(isBlurredMask);
+
+/**
+ * Apply the operations in place to `n` pixels held as one Float64Array per channel.
+ *
+ * `blurred` holds, for each blurred mask among the operations in turn, the weights it
+ * gives these pixels (an array of n). A mask whose weights are not given is taken without
+ * its blur.
+ */
+export function applyOps(ops, planes, n, blurred = []) {
   for (const plane of planes) {
     for (let i = 0; i < n; i++) {
       const x = plane[i];
       plane[i] = x > 0 ? (x < 1 ? x : 1) : 0; // also maps NaN to 0
     }
   }
+  let mask = null; // the weight of each pixel, or null while there is no mask
+  let selected = null; // scratch for a mask that is worked out here
+  let held = null; // the pixels as they were before the operation in hand
+  let nextBlurred = 0;
   for (const op of ops) {
+    if (op.kind === 'mask') {
+      const given = isBlurredMask(op) ? blurred[nextBlurred++] : null;
+      if (op.all) mask = null;
+      else mask = given ?? selectInto(op, planes, n, selected ??= new Float64Array(n));
+      continue;
+    }
+    if (mask) {
+      held ??= planes.map(() => new Float64Array(n));
+      planes.forEach((plane, c) => held[c].set(n === plane.length ? plane : plane.subarray(0, n)));
+    }
     if (op.kind === 'channels') {
       for (let c = 0; c < planes.length; c++) {
         const plane = planes[c];
@@ -129,7 +166,50 @@ export function applyOps(ops, planes, n) {
         }
       }
     }
+    if (mask) {
+      for (let c = 0; c < planes.length; c++) {
+        const plane = planes[c];
+        const before = held[c];
+        for (let i = 0; i < n; i++) {
+          const m = mask[i];
+          if (m >= 1) continue;
+          const y = m > 0 ? before[i] + m * (plane[i] - before[i]) : before[i];
+          plane[i] = y > 0 ? (y < 1 ? y : 1) : 0;
+        }
+      }
+    }
   }
+}
+
+const BUILD_CHUNK = 1 << 18; // pixels handled at a time by buildMasks
+
+/**
+ * The blurred masks of an image under the operations, in order: for each, the picture is
+ * taken as far as the mask, every pixel's selection is found, and the selection is
+ * blurred. This is what the display does on the GPU and what export does across its
+ * workers; it is here in one piece for checking them, and takes a few seconds an image.
+ * Returns blurred masks as mask.js describes them.
+ */
+export function buildMasks(image, ops) {
+  const { width, height, channels, data } = image;
+  const pixels = width * height;
+  const rowsPerChunk = Math.max(1, Math.floor(BUILD_CHUNK / width));
+  const masks = [];
+  ops.forEach((op, position) => {
+    if (!isBlurredMask(op)) return;
+    const above = ops.slice(0, position);
+    const selected = new Float32Array(pixels);
+    const planes = Array.from({ length: channels }, () => new Float64Array(rowsPerChunk * width));
+    for (let row = 0; row < height; row += rowsPerChunk) {
+      const rows = Math.min(rowsPerChunk, height - row);
+      const count = rows * width;
+      planes.forEach((plane, c) => plane.set(data.subarray(c * pixels + row * width, c * pixels + row * width + count)));
+      applyOps(above, planes, count, masks.map((mask) => maskRows(mask, width, row, rows)));
+      selectInto(op, planes, count, selected.subarray(row * width, row * width + count));
+    }
+    masks.push(blurMask(selected, width, height, op.sigma));
+  });
+  return masks;
 }
 
 /** The result of the operations for a single pixel: an array of channel values. */

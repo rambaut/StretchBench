@@ -1032,7 +1032,8 @@ button.layer-title {
 }
 
 /* The hue slider's track shows the hues, each beneath the place the thumb's centre has there. */
-.hue-row input[type="range"].hue-range {
+.hue-row input[type="range"].hue-range,
+.slider-field input[type="range"].hue-range {
   --hues: linear-gradient(to right, #f00 6px, #ff0 calc(16.667% + 4px), #0f0 calc(33.333% + 2px), #0ff 50%,
     #00f calc(66.667% - 2px), #f0f calc(83.333% - 4px), #f00 calc(100% - 6px));
   appearance: none;
@@ -1090,4 +1091,62 @@ button.layer-title {
   display: grid;
   gap: 6px;
   justify-items: start;
+}
+
+/* Mask */
+
+.button[aria-pressed="true"],
+.button[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--surface-active);
+  border-color: var(--text-faint);
+}
+
+/* Layers applied through a mask are set in from the Mask layer that they belong to. */
+.layer.masked {
+  margin-left: 12px;
+}
+
+.masked-tag {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.layer.disabled .masked-tag {
+  opacity: 0.45;
+}
+
+.hue-plot {
+  display: block;
+  width: 100%;
+  border-radius: 3px;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+/* Says that the mask, not the picture, is on the screen; pressing it brings the picture back. */
+.mask-badge {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  max-width: calc(100% - 24px);
+  padding: 5px 12px;
+  overflow: hidden;
+  transform: translateX(-50%);
+  background: var(--surface-raised);
+  border: 1px solid var(--text-faint);
+  border-radius: 13px;
+  color: var(--text);
+  font: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mask-badge:hover {
+  background: var(--surface-hover);
 }

@@ -11,7 +11,8 @@
 //            colours layers are linked.
 //   weights  which luminance a luminance layer uses: 'rec709' or 'equal'
 // A layer of a type that measures the image also carries `measured` (see measure.js),
-// which follows from the rest and is not part of a snapshot.
+// which follows from the rest and is not part of a snapshot. A Mask layer (types/mask.js)
+// changes nothing itself but decides where the layers after it act, until the next one.
 
 import { layerTypes } from './types/index.js';
 
@@ -163,6 +164,26 @@ export class Stack {
       if (layer.linked || c === layer.channel) Object.assign(layer.params[c], structuredClone(patch));
     }
     this.emit(index, false);
+  }
+
+  /**
+   * Give every channel parameters of its own in one step: `patches` holds one for each
+   * channel. The layer then works on the channels with a setting for each, and its
+   * controls edit the channel they were on (the first, if they were on them all).
+   */
+  setEachParams(id, patches) {
+    const index = this.indexOf(id);
+    if (index < 0) return;
+    const layer = this.layers[index];
+    if (!Array.isArray(patches) || patches.length !== layer.params.length) return;
+    layer.params.forEach((params, c) => Object.assign(params, structuredClone(patches[c])));
+    // An image with one channel has nothing to unlink.
+    if (layer.params.length > 1) {
+      if (layer.linked || layer.mode !== 'rgb') layer.channel = 0;
+      layer.linked = false;
+      layer.mode = 'rgb';
+    }
+    this.emit(index, true);
   }
 
   // --- Whole-stack operations -------------------------------------------------

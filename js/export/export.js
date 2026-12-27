@@ -2,6 +2,8 @@
 // (stretch/apply.js), by a pool of workers; nothing here goes through the display's tables.
 
 import { fitsContainer, tiffContainer, xisfContainer } from './containers.js';
+import { compileStack, isBlurredMask } from '../stretch/apply.js';
+import { maskRows } from '../stretch/mask.js';
 
 /**
  * The formats on offer. `encoding` is how the workers lay out the pixels:
@@ -35,12 +37,22 @@ const MAX_WORKERS = 8;
 /**
  * Render `image` through `layers` (a snapshot of the stack) in the given format.
  * Resolves with a Blob holding the file. `onProgress` is called with a fraction, 0 to 1.
+ *
+ * The image is handed to the workers a band of rows at a time. A stack with blurred masks
+ * takes a pass over the image for each of them first: the workers find every pixel's
+ * selection as the picture stands at the mask, one of them blurs it, and from then on each
+ * band is sent out with the weights that the mask gives its pixels.
  */
 export async function exportImage(image, layers, format, onProgress = () => {}) {
   const { width, height, channels, data } = image;
   const pixels = width * height;
   const rowsPerChunk = Math.max(1, Math.floor(CHUNK_PIXELS / width));
   const chunkCount = Math.ceil(height / rowsPerChunk);
+  const ops = compileStack(layers, channels);
+  // Where in the stack each blurred mask is, and the masks as they are built.
+  const maskAt = ops.flatMap((op, position) => (isBlurredMask(op) ? [position] : []));
+  const masks = [];
+  const passes = maskAt.length + 1;
 
   let canvas = null;
   let context = null;
@@ -57,45 +69,67 @@ export async function exportImage(image, layers, format, onProgress = () => {}) 
     MAX_WORKERS, chunkCount, Math.max(1, (navigator.hardwareConcurrency ?? 4) - 1));
   const workers = Array.from({ length: workerCount },
     () => new Worker(new URL('./export.worker.js', import.meta.url), { type: 'module' }));
-  try {
+  let pass = 0;
+
+  /**
+   * Have the workers do `task` for every chunk of the image. Each takes the next chunk when
+   * it finishes one, so only a few chunks of the image are copied at any moment.
+   * `onChunk(message, row, rows)` is given each result.
+   */
+  const overImage = (task, onChunk) => new Promise((resolve, reject) => {
     let next = 0;
     let done = 0;
-    await new Promise((resolve, reject) => {
-      // Each worker takes the next chunk when it finishes one, so only a few chunks of the
-      // image are copied at any moment.
-      const give = (worker) => {
-        if (next >= chunkCount) return;
-        const id = next++;
-        const row = id * rowsPerChunk;
-        const count = Math.min(rowsPerChunk, height - row) * width;
-        const samples = Array.from({ length: channels },
-          (_, c) => data.slice(c * pixels + row * width, c * pixels + row * width + count));
-        worker.postMessage(
-          { id, layers, samples, count, encoding: format.encoding, littleEndian: format.littleEndian },
-          samples.map((plane) => plane.buffer));
+    const give = (worker) => {
+      if (next >= chunkCount) return;
+      const id = next++;
+      const row = id * rowsPerChunk;
+      const rows = Math.min(rowsPerChunk, height - row);
+      const count = rows * width;
+      const samples = Array.from({ length: channels },
+        (_, c) => data.slice(c * pixels + row * width, c * pixels + row * width + count));
+      const blurred = masks.map((mask) => maskRows(mask, width, row, rows));
+      worker.postMessage(
+        { ...task, id, layers, samples, count, blurred },
+        [...samples, ...blurred].map((plane) => plane.buffer));
+    };
+    for (const worker of workers) {
+      worker.onerror = (event) => reject(new Error(event.message || 'The export failed'));
+      worker.onmessage = ({ data: message }) => {
+        if (message.error) {
+          reject(new Error(message.error));
+          return;
+        }
+        const row = message.id * rowsPerChunk;
+        onChunk(message, row, Math.min(rowsPerChunk, height - row));
+        onProgress((pass + ++done / chunkCount) / passes);
+        if (done === chunkCount) resolve();
+        else give(worker);
       };
-      for (const worker of workers) {
+      give(worker);
+    }
+  });
+
+  try {
+    for (const position of maskAt) {
+      const selected = new Float32Array(pixels);
+      await overImage({ task: 'select', position },
+        (message, row) => selected.set(new Float32Array(message.selected), row * width));
+      masks.push(await new Promise((resolve, reject) => {
+        const [worker] = workers;
         worker.onerror = (event) => reject(new Error(event.message || 'The export failed'));
-        worker.onmessage = ({ data: message }) => {
-          if (message.error) {
-            reject(new Error(message.error));
-            return;
-          }
-          if (context) {
-            const row = message.id * rowsPerChunk;
-            const rows = Math.min(rowsPerChunk, height - row);
-            context.putImageData(
-              new ImageData(new Uint8ClampedArray(message.parts[0]), width, rows), 0, row);
-          } else {
-            results[message.id] = message.parts;
-          }
-          onProgress(++done / chunkCount);
-          if (done === chunkCount) resolve();
-          else give(worker);
-        };
-        give(worker);
-      }
-    });
+        worker.onmessage = ({ data: message }) => (message.error ? reject(new Error(message.error)) : resolve(message.mask));
+        worker.postMessage({ task: 'blur', selected, width, height, sigma: ops[position].sigma }, [selected.buffer]);
+      }));
+      pass++;
+    }
+    await overImage({ task: 'render', encoding: format.encoding, littleEndian: format.littleEndian },
+      (message, row, rows) => {
+        if (context) {
+          context.putImageData(new ImageData(new Uint8ClampedArray(message.parts[0]), width, rows), 0, row);
+        } else {
+          results[message.id] = message.parts;
+        }
+      });
   } finally {
     for (const worker of workers) worker.terminate();
   }

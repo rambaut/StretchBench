@@ -2,14 +2,16 @@
 //
 // A sample is a square of image pixels. Its level is the median of those pixels as they
 // arrive at its layer, so the pixels are taken from the original image and carried
-// through the layers above exactly (apply.js). Results go on the layer as `measured`:
+// through the layers above exactly (apply.js). If one of those layers is a blurred mask,
+// the weights it gives the pixels are read from where the mask has been built (the
+// viewer). Results go on the layer as `measured`:
 //   { samples:   { [id]: [level per channel] },
 //     luminance: { [id]: level }               of the pixels' luminance (colour images)
 //     noise:     [sigma per channel] | null    pooled over the background samples
 //     input:     [{ median, mad } per channel] } of a scattering of pixels across the image
 // (see types/samples.js, which turns them into the layer's curve).
 
-import { applyOps, compileStack } from './apply.js';
+import { applyOps, blurredMasks, compileStack } from './apply.js';
 import { layerTypes } from './types/index.js';
 import { weightsOf } from './weights.js';
 
@@ -57,8 +59,11 @@ function scatter(image) {
   return positions;
 }
 
-/** Measure one layer's samples at the output of the layers `above` it. */
-function measure(layer, above, image) {
+/**
+ * Measure one layer's samples at the output of the layers `above` it. `readMask(id,
+ * indices)` gives the weights that the blurred mask of layer `id` has at those pixels.
+ */
+function measure(layer, above, image, readMask) {
   const params = layer.params[0];
   const { width, height, channels, data } = image;
   const pixels = width * height;
@@ -90,7 +95,22 @@ function measure(layer, above, image) {
     }
     for (let i = 0; i < positions.length; i++) plane[o + i] = data[base + positions[i]];
   }
-  applyOps(compileStack(above, channels), planes, total);
+  const ops = compileStack(above, channels);
+  const masks = readMask ? blurredMasks(ops) : [];
+  let blurred = [];
+  if (masks.length) {
+    // Which pixels of the image these are, in the same order.
+    const indices = new Uint32Array(total);
+    let o = 0;
+    for (const { x0, y0, columns, rows } of windows) {
+      for (let y = y0; y < y0 + rows; y++) {
+        for (let x = x0; x < x0 + columns; x++) indices[o++] = y * width + x;
+      }
+    }
+    indices.set(positions, o);
+    blurred = masks.map((op) => readMask(op.id, indices));
+  }
+  applyOps(ops, planes, total, blurred);
 
   const samples = {};
   const noise = [];
@@ -135,12 +155,18 @@ function measure(layer, above, image) {
 }
 
 /**
+ * Bring the measurements of layer k up to date, if it is of a type that measures. The
+ * masks of the layers above it must have been built by then if `readMask` is to find them.
+ */
+export function measureLayer(layers, k, image, readMask = null) {
+  const layer = layers[k];
+  if (layerTypes[layer.type].measures) layer.measured = measure(layer, layers.slice(0, k), image, readMask);
+}
+
+/**
  * Bring the measurements of the layers from index `from` onward up to date. Layers before
  * it are unchanged, and so are theirs.
  */
-export function measureLayers(layers, image, from = 0) {
-  for (let k = Math.max(0, from); k < layers.length; k++) {
-    const layer = layers[k];
-    if (layerTypes[layer.type].measures) layer.measured = measure(layer, layers.slice(0, k), image);
-  }
+export function measureLayers(layers, image, from = 0, readMask = null) {
+  for (let k = Math.max(0, from); k < layers.length; k++) measureLayer(layers, k, image, readMask);
 }

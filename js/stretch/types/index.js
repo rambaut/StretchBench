@@ -10,6 +10,7 @@
 //   op(layer, channels) → the operation for apply.js, in place of compile()
 //   modes               what the layer can work on (see stack.js)
 //   measures            true if it needs `layer.measured` (see ../measure.js)
+//   readsLuminance      true if it reads the pixel's luminance whatever its mode
 //
 // The controls for each type live in js/ui/.
 
@@ -17,5 +18,6 @@ import { levels } from './levels.js';
 import { curves } from './curves.js';
 import { ghs } from './ghs.js';
 import { samples } from './samples.js';
+import { mask } from './mask.js';
 
-export const layerTypes = { levels, curves, ghs, samples };
+export const layerTypes = { levels, curves, ghs, samples, mask };

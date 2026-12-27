@@ -71,19 +71,30 @@ export function numberField({ label, title, ...options }) {
   return { element, ...number };
 }
 
-/** A labelled slider with a number input beside it. Returns { element, set(value) }. */
-export function sliderField({ label, title, min, max, step, digits = 4, onChange }) {
-  const range = el('input', { type: 'range', min, max, step, 'aria-label': label });
+/**
+ * A labelled slider with a number input beside it. Returns { element, range, set(value) }.
+ * `rangeClass` styles the slider. `curve`, if given, makes the slider finer at the low
+ * end: the value is max × (its position, 0 to 1) ^ curve, where min is 0.
+ */
+export function sliderField({ label, title, min, max, step, digits = 4, rangeClass, curve = 1, onChange }) {
+  const bent = curve !== 1;
+  const range = el('input', {
+    type: 'range', class: rangeClass, min: bent ? 0 : min, max: bent ? 1 : max, step: bent ? 0.001 : step, 'aria-label': label,
+  });
   const number = numberInput({ min, max, digits, step, onChange });
   number.input.setAttribute('aria-label', label);
-  range.addEventListener('input', () => onChange(Number(range.value)));
+  range.addEventListener('input', () => {
+    const position = Number(range.value);
+    onChange(bent ? Number((max * position ** curve).toPrecision(3)) : position);
+  });
   const element = el('div', { class: 'slider-field', title },
     el('span', { textContent: label }), range, number.input);
   return {
     element,
+    range,
     set(value) {
       number.set(value);
-      range.value = value;
+      range.value = bent ? (value / max) ** (1 / curve) : value;
     },
   };
 }

@@ -11,6 +11,10 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 /**
  * `ctx` (see layer-panel.js) gives access to the layer: params(), setParams(patch),
  * curve(), inputSummary() and the histogram `source`.
+ *
+ * Auto fits the stretch to the data entering the layer. For a colour image there are two
+ * ways of doing that to the channels: linked, where one fit to them all is given to every
+ * channel, and unlinked, where each channel is given a fit of its own.
  */
 export function levelsEditor(ctx) {
   const set = {
@@ -39,19 +43,35 @@ export function levelsEditor(ctx) {
   });
   const white = numberField({ label: 'White', title: 'Input value mapped to 1', onChange: set.white });
 
+  // What Auto does, for the tooltips.
+  const AUTO = 'Clip just below the background and bring the median up to 0.25';
+  const auto = button('Auto', () => ctx.setParams(levels.auto(ctx.inputSummary())), { title: AUTO });
+  const autoLinked = button('Auto linked', () => ctx.setLinkedParams(levels.auto(ctx.combinedSummary())), {
+    title: `${AUTO}, with the same settings for every channel: the colours keep their balance`,
+  });
+  const autoUnlinked = button('Auto unlinked',
+    () => ctx.setEachParams(ctx.channelSummaries().map((summary) => levels.auto(summary))), {
+      title: `${AUTO}, for each channel on its own: the background comes out a neutral grey, `
+        + 'and the balance of the colours changes. R, G and B then have their own settings.',
+    });
+
   const element = el('div', { class: 'editor' },
     view.element,
     el('div', { class: 'field-row' }, black.element, mid.element, white.element),
     el('div', { class: 'button-row' },
-      button('Auto', () => ctx.setParams(levels.auto(ctx.inputSummary())), {
-        title: 'Clip just below the background and bring the median up to 0.25',
-      }),
+      auto, autoLinked, autoUnlinked,
       button('Reset', () => ctx.setParams(levels.defaults()))));
 
   return {
     element,
     refresh() {
       const params = ctx.params();
+      // The choice is between ways of treating the channels, so there is none for an image
+      // with one channel, nor while the layer works on luminance.
+      const choice = ctx.channels() > 1 && ctx.layer.mode === 'rgb';
+      auto.hidden = choice;
+      autoLinked.hidden = !choice;
+      autoUnlinked.hidden = !choice;
       view.curve = ctx.curve();
       view.markers = [
         { id: 'black', value: params.black, fill: '#0c0c0c' },

@@ -1,7 +1,15 @@
 // Renders part of an exported image: applies the stack to a run of pixels exactly, in
 // 64-bit float (see stretch/apply.js), and encodes the result for the file.
+//
+// The page asks for one of three things:
+//   render  the stack applied to a run of pixels and encoded. `blurred` holds the weights
+//           that each blurred mask of the stack gives those pixels;
+//   select  the selection of the mask at `position` in the stack's operations for a run of
+//           pixels, as the picture stands when it reaches that mask;
+//   blur    a whole selection blurred into a mask (see stretch/mask.js).
 
 import { applyOps, compileStack } from '../stretch/apply.js';
+import { blurMask, selectInto } from '../stretch/mask.js';
 
 let planes = []; // Float64 working copies, reused between chunks
 
@@ -50,15 +58,29 @@ const ENCODERS = {
   },
 };
 
-self.onmessage = ({ data: { id, layers, samples, count, encoding, littleEndian } }) => {
+self.onmessage = ({ data: message }) => {
+  const { id, task } = message;
   try {
+    if (task === 'blur') {
+      const mask = blurMask(message.selected, message.width, message.height, message.sigma);
+      self.postMessage({ mask }, [mask.data.buffer]);
+      return;
+    }
+    const { layers, samples, count, blurred } = message;
     if (planes.length !== samples.length || planes[0].length < count) {
       planes = samples.map(() => new Float64Array(count));
     }
     samples.forEach((source, c) => planes[c].set(source));
     const active = planes.map((plane) => plane.subarray(0, count));
-    applyOps(compileStack(layers, samples.length), active, count);
-    const parts = ENCODERS[encoding](active, count, littleEndian);
+    const ops = compileStack(layers, samples.length);
+    if (task === 'select') {
+      applyOps(ops.slice(0, message.position), active, count, blurred);
+      const selected = selectInto(ops[message.position], active, count, new Float32Array(count));
+      self.postMessage({ id, selected: selected.buffer }, [selected.buffer]);
+      return;
+    }
+    applyOps(ops, active, count, blurred);
+    const parts = ENCODERS[message.encoding](active, count, message.littleEndian);
     self.postMessage({ id, parts }, parts);
   } catch (error) {
     self.postMessage({ id, error: error?.message ?? String(error) });

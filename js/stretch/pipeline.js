@@ -17,12 +17,19 @@
 // distribution at the start of the current run and the node values of the run so far. A
 // distribution is a count per domain cell for each channel, the list of occupied cells,
 // and the number of pixels sitting exactly at 0 and at 1.
+//
+// A mask layer (see mask.js) changes nothing, but adds to the state the weight that each
+// sampled pixel has in the mask. While there is one, every layer is followed through the
+// samples, since what it does to a pixel depends on the pixel's weight. The weights of a
+// blurred mask depend on the rest of the picture and are asked of `masks`, which is the
+// viewer: it builds such masks on the GPU.
 
 import {
   CELL_COUNT, NODE_COUNT, TABLE_BLOCK, TABLE_WIDTH, TABLE_HEIGHT, cellCurvature, locate,
   nodeValues,
 } from './domain.js';
-import { layerOp } from './apply.js';
+import { isBlurredMask, layerOp } from './apply.js';
+import { HUE_BINS, hueBin, selectInto } from './mask.js';
 
 /**
  * Pixels sampled to follow the distribution through luminance and mix layers. Each such
@@ -34,9 +41,13 @@ export const SAMPLE_COUNT = 1 << 16;
 export const MAX_STAGES = 32;
 /** The most mix stages among them (the size of the shader's matrix arrays). */
 export const MAX_MIX_STAGES = 8;
+/** The most mask stages among them, and the most of those that are blurred (one texture each). */
+export const MAX_MASK_STAGES = 8;
+export const MAX_MASK_TEXTURES = 4;
 export const STAGE_CHANNELS = 0;
 export const STAGE_LUMINANCE = 1;
 export const STAGE_MIX = 2;
+export const STAGE_MASK = 3;
 
 const clamp01 = (v) => (v > 0 ? (v < 1 ? v : 1) : 0); // also maps NaN to 0
 
@@ -168,19 +179,21 @@ function summarise(values, counts, occupied, total) {
 
 /**
  * A sample of the image's pixels: one from each of `count` equal runs of the image, at a
- * scrambled place within its run so that the samples do not line up in columns.
+ * scrambled place within its run so that the samples do not line up in columns. Returns
+ * their values per channel and which pixels they are.
  */
 function takeSamples(image, count) {
   const pixels = image.width * image.height;
   const n = Math.min(count, pixels);
   const samples = Array.from({ length: image.channels }, () => new Float64Array(n));
+  const indices = new Uint32Array(n);
   for (let i = 0; i < n; i++) {
     const start = Math.floor((i * pixels) / n);
     const length = Math.max(1, Math.floor(((i + 1) * pixels) / n) - start);
-    const index = start + ((Math.imul(i, 0x9e3779b1) >>> 0) % length);
+    const index = indices[i] = start + ((Math.imul(i, 0x9e3779b1) >>> 0) % length);
     for (let c = 0; c < image.channels; c++) samples[c][i] = clamp01(image.data[c * pixels + index]);
   }
-  return samples;
+  return { samples, indices };
 }
 
 export class Pipeline {
@@ -190,11 +203,17 @@ export class Pipeline {
     this.stats = []; // exact statistics of the image, per channel
     this.nodes = nodeValues();
     this.initial = null; // the state of the data entering the first layer
-    this.stages = []; // per layer: { id, kind, after, lum?, mix? }
+    this.stages = []; // per layer: { id, kind, after, lum?, mix?, solo?, mask? }
     this.buffers = new Map(); // layer id → arrays reused between updates
     this.maxStages = MAX_STAGES; // the viewer may lower this to what its GPU can hold
-    this.dirty = 0; // first layer recomputed since the last program()
-    this.gpuStages = []; // the stages of the last program, by position
+    this.gpuStages = []; // what was last put in each table: { key, source }, by position
+    /**
+     * Where the weights of blurred masks come from: { build({ id, index, layers, op,
+     * program, indices }) → weights | null }. It is given the mask's layer and operation,
+     * `program()` for the stack down to and including that layer, and the image pixels
+     * whose weights are wanted, and returns null if it cannot build the mask.
+     */
+    this.masks = null;
     this.tables = []; // one table per program stage, reused between updates
     this.curvature = new Float64Array(CELL_COUNT); // scratch
   }
@@ -214,34 +233,41 @@ export class Pipeline {
       },
       samples: null,
       positions: null,
+      mask: null,
       summaries: [],
     };
-    if (image.channels === 3) {
-      // Only luminance layers need the samples, and a mono image cannot have one.
-      this.initial.samples = takeSamples(image, SAMPLE_COUNT);
-      this.initial.positions = this.initial.samples.map((plane) => plane.map(locate));
-    }
+    const { samples, indices } = takeSamples(image, SAMPLE_COUNT);
+    this.initial.samples = samples;
+    this.initial.positions = samples.map((plane) => plane.map(locate));
+    this.indices = indices; // the image pixels that the samples are
     this.stages = [];
     this.buffers.clear();
-    this.dirty = 0;
     this.gpuStages = [];
   }
 
-  /** Recompute the layers from index `from` onward; earlier layers are unchanged. */
-  update(layers, from = 0) {
+  /**
+   * Recompute the layers from index `from` onward; earlier layers are unchanged.
+   * `prepare(k)`, if given, is called before layer k is evaluated, when the layers above
+   * it are up to date: the moment for a layer to measure its input.
+   */
+  update(layers, from = 0, prepare = null) {
     const start = Math.min(from, this.stages.length);
-    this.dirty = Math.min(this.dirty, start);
     for (let k = start; k < layers.length; k++) {
+      prepare?.(k);
       const layer = layers[k];
       const before = this.stateBefore(k);
       const op = layer.enabled ? layerOp(layer, this.channels) : null;
       if (!op) {
         // A layer that is switched off, or has nothing to do, passes its input through.
         this.stages[k] = { id: layer.id, kind: 'identity', after: before };
+      } else if (op.kind === 'mask') {
+        this.maskStage(layer, op, before, k, layers);
       } else if (op.kind === 'luminance') {
         this.stages[k] = this.luminanceStage(layer, op, before);
       } else if (op.kind === 'mix') {
         this.stages[k] = this.mixStage(layer, op, before);
+      } else if (before.mask) {
+        this.stages[k] = this.soloStage(layer, op, before);
       } else {
         this.stages[k] = this.channelsStage(layer, op, before);
       }
@@ -277,6 +303,142 @@ export class Pipeline {
   }
 
   /**
+   * A per-channel layer under a mask cannot join a run: what it does to a pixel depends on
+   * the pixel's weight. The sampled pixels are brought up to date, put through the layer's
+   * curves (read from their node values) as far as their weights say, and counted.
+   */
+  soloStage(layer, op, before) {
+    const n = before.samples[0].length;
+    const all = Array.from({ length: this.channels }, (_, c) => c);
+    const buffers = this.buffersFor(layer);
+    const solo = buffers.solo ??= {
+      values: all.map(() => new Float64Array(NODE_COUNT)),
+      samples: all.map(() => new Float64Array(n)),
+      positions: all.map(() => new Float64Array(n)),
+      dist: all.map(() => new Float64Array(CELL_COUNT)),
+    };
+    const { mask } = before;
+    const weight = this.total / n;
+    const last = CELL_COUNT - 1;
+    const curves = [];
+    const zeros = [];
+    const ones = [];
+    for (const c of all) {
+      const twin = op.fns.indexOf(op.fns[c]);
+      const curve = curves[c] = twin < c ? curves[twin] : applyLayer(op.fns[c], this.nodes, solo.values[c]);
+      const values = before.values[c];
+      const untouched = values === this.nodes;
+      const samples = before.samples[c];
+      const positions = before.positions[c];
+      const out = solo.samples[c];
+      const outPositions = solo.positions[c];
+      const counts = solo.dist[c];
+      counts.fill(0);
+      let zero = 0;
+      let one = 0;
+      for (let i = 0; i < n; i++) {
+        const x = untouched ? samples[i] : valueAt(values, positions[i]);
+        const m = mask[i];
+        let y = x;
+        if (m > 0) {
+          const full = valueAt(curve, untouched ? positions[i] : locate(x));
+          y = m >= 1 ? full : clamp01(x + m * (full - x));
+        }
+        out[i] = y;
+        const position = outPositions[i] = locate(y);
+        counts[position < last ? position | 0 : last] += weight;
+        if (y <= 0) zero += weight;
+        else if (y >= 1) one += weight;
+      }
+      zeros[c] = zero;
+      ones[c] = one;
+    }
+    return {
+      id: layer.id,
+      kind: 'solo',
+      solo: { values: curves },
+      after: {
+        values: all.map(() => this.nodes),
+        dist: { counts: solo.dist, occupied: solo.dist.map(occupiedCells), zeros, ones },
+        samples: solo.samples,
+        positions: solo.positions,
+        mask,
+        summaries: [],
+      },
+    };
+  }
+
+  /**
+   * A mask layer leaves the data as it is and sets the weights that the layers after it
+   * are applied with (none, if it selects everything). The sampled pixels are brought up
+   * to date to find their selection, and to count what the layer's card shows: the
+   * luminance that the level range is compared with, and the hues present. A blurred mask
+   * is then built by `masks`, which gives back the samples' weights in it; without that,
+   * the selection stands in unblurred. Only MAX_MASK_TEXTURES blurred masks are built at
+   * once: the ones nearest the top of the stack.
+   */
+  maskStage(layer, op, before, k, layers) {
+    const n = before.samples[0].length;
+    const colour = this.channels === 3;
+    const buffers = this.buffersFor(layer);
+    const scratch = buffers.mask ??= {
+      samples: before.samples.map(() => new Float64Array(n)),
+      selected: new Float32Array(n),
+      counts: new Float64Array(CELL_COUNT),
+      hues: new Float64Array(HUE_BINS),
+    };
+    before.samples.forEach((samples, c) => {
+      const values = before.values[c];
+      const positions = before.positions[c];
+      const out = scratch.samples[c];
+      if (values === this.nodes) out.set(samples);
+      else for (let i = 0; i < n; i++) out[i] = valueAt(values, positions[i]);
+    });
+    const weight = this.total / n;
+    let lum = null;
+    if (colour) {
+      const [wr, wg, wb] = op.weights;
+      const [r, g, b] = scratch.samples;
+      const last = CELL_COUNT - 1;
+      scratch.counts.fill(0);
+      scratch.hues.fill(0);
+      for (let i = 0; i < n; i++) {
+        const position = locate(wr * r[i] + wg * g[i] + wb * b[i]);
+        scratch.counts[position < last ? position | 0 : last] += weight;
+        // Hues are counted by how colourful the pixel is, so that noise about grey counts for little.
+        const bin = hueBin(r[i], g[i], b[i]);
+        if (bin >= 0) scratch.hues[bin] += Math.max(r[i], g[i], b[i]) - Math.min(r[i], g[i], b[i]);
+      }
+      lum = { values: this.nodes, weights: op.weights, counts: scratch.counts, occupied: occupiedCells(scratch.counts), summary: null };
+    }
+    const stage = this.stages[k] = {
+      id: layer.id,
+      kind: 'mask',
+      lum,
+      mask: { op, hues: colour ? scratch.hues : null, coverage: 1, built: null, crowded: false },
+      after: { ...before, mask: null },
+    };
+    if (op.all) return stage;
+
+    let weights = selectInto(op, scratch.samples, n, scratch.selected);
+    if (isBlurredMask(op)) {
+      let held = 0;
+      for (let j = 0; j < k; j++) if (this.stages[j].kind === 'mask' && this.stages[j].mask.built) held++;
+      stage.mask.crowded = held >= MAX_MASK_TEXTURES;
+      const built = stage.mask.crowded ? null : this.masks?.build({
+        id: layer.id, index: k, layers, op, program: () => this.program(k + 1), indices: this.indices,
+      }) ?? null;
+      stage.mask.built = !!built;
+      if (built) weights = built;
+    }
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += weights[i];
+    stage.mask.coverage = sum / n;
+    stage.after.mask = weights;
+    return stage;
+  }
+
+  /**
    * A luminance layer ends the run of per-channel layers before it. The sampled pixels are
    * brought up to date through that run, carried through this layer as apply.js does it
    * (with the curve read from its node values, which is quicker and plenty for a
@@ -309,10 +471,14 @@ export class Pipeline {
     const [outR, outG, outB] = lum.samples;
     const [outPositionsR, outPositionsG, outPositionsB] = lum.positions;
     const [countsR, countsG, countsB] = lum.dist;
+    const { mask } = before;
     for (let i = 0; i < n; i++) {
       let r = untouched[0] ? samplesR[i] : valueAt(valuesR, positionsR[i]);
       let g = untouched[1] ? samplesG[i] : valueAt(valuesG, positionsG[i]);
       let b = untouched[2] ? samplesB[i] : valueAt(valuesB, positionsB[i]);
+      const r0 = r;
+      const g0 = g;
+      const b0 = b;
       const luminance = wr * r + wg * g + wb * b;
       const position = locate(luminance);
       lum.counts[position < last ? position | 0 : last] += weight;
@@ -331,6 +497,13 @@ export class Pipeline {
         }
       } else {
         r = g = b = target;
+      }
+      if (mask && mask[i] < 1) {
+        // Through a mask the pixel goes only part of the way.
+        const m = mask[i];
+        r = m > 0 ? clamp01(r0 + m * (r - r0)) : r0;
+        g = m > 0 ? clamp01(g0 + m * (g - g0)) : g0;
+        b = m > 0 ? clamp01(b0 + m * (b - b0)) : b0;
       }
       outR[i] = r;
       outG[i] = g;
@@ -364,6 +537,7 @@ export class Pipeline {
         dist: { counts: lum.dist, occupied: lum.dist.map(occupiedCells), zeros, ones },
         samples: lum.samples,
         positions: lum.positions,
+        mask,
         summaries: [],
       },
     };
@@ -410,6 +584,7 @@ export class Pipeline {
     const [outPositionsR, outPositionsG, outPositionsB] = mix.positions;
     const [countsR, countsG, countsB] = mix.dist;
     const [counts0, counts1, counts2] = mix.counts;
+    const { mask } = before;
     for (let i = 0; i < n; i++) {
       const pr = untouched[0] ? samplesR[i] : valueAt(valuesR, positionsR[i]);
       const pg = untouched[1] ? samplesG[i] : valueAt(valuesG, positionsG[i]);
@@ -423,9 +598,18 @@ export class Pipeline {
       const c0 = valueAt(curve0, p0);
       const c1 = valueAt(curve1, p1);
       const c2 = valueAt(curve2, p2);
-      const r = outR[i] = clamp01(b0 * c0 + b1 * c1 + b2 * c2 + q0);
-      const g = outG[i] = clamp01(b3 * c0 + b4 * c1 + b5 * c2 + q1);
-      const b = outB[i] = clamp01(b6 * c0 + b7 * c1 + b8 * c2 + q2);
+      let r = clamp01(b0 * c0 + b1 * c1 + b2 * c2 + q0);
+      let g = clamp01(b3 * c0 + b4 * c1 + b5 * c2 + q1);
+      let b = clamp01(b6 * c0 + b7 * c1 + b8 * c2 + q2);
+      if (mask && mask[i] < 1) {
+        const m = mask[i];
+        r = m > 0 ? clamp01(pr + m * (r - pr)) : pr;
+        g = m > 0 ? clamp01(pg + m * (g - pg)) : pg;
+        b = m > 0 ? clamp01(pb + m * (b - pb)) : pb;
+      }
+      outR[i] = r;
+      outG[i] = g;
+      outB[i] = b;
       const xr = outPositionsR[i] = locate(r);
       const xg = outPositionsG[i] = locate(g);
       const xb = outPositionsB[i] = locate(b);
@@ -458,6 +642,7 @@ export class Pipeline {
         dist: { counts: mix.dist, occupied: mix.dist.map(occupiedCells), zeros, ones },
         samples: mix.samples,
         positions: mix.positions,
+        mask,
         summaries: [],
       },
     };
@@ -478,66 +663,129 @@ export class Pipeline {
     return this.stages[k]?.kind === 'mix';
   }
 
+  /** Whether layer k has a luminance of its own to show: a luminance layer's, or a mask's. */
+  hasLuminance(k) {
+    return !!this.stages[k]?.lum;
+  }
+
+  /** Whether layer k is applied through a mask. */
+  isMasked(k) {
+    return !!this.stateBefore(Math.min(k, this.stages.length)).mask;
+  }
+
+  /**
+   * What mask layer k found, or null if it is not an applied mask layer: { op, hues,
+   * coverage, built, crowded }. `hues` counts the hues entering it (HUE_BINS bins, colour
+   * images only), `coverage` is the mean weight of its mask, and `built` is false if the
+   * mask should be blurred but could not be: because there are MAX_MASK_TEXTURES blurred
+   * masks above it (`crowded`), or else because the viewer cannot make one.
+   */
+  maskInfo(k) {
+    return this.stages[k]?.kind === 'mask' ? this.stages[k].mask : null;
+  }
+
   // --- For the GPU ----------------------------------------------------------
 
   /**
    * The stack as a list of stages for the viewer's shader, or null when nothing is applied:
-   * { stages: [{ kind, weights, mix }], tables, dirtyFrom, truncated }. A run of
-   * per-channel layers is one STAGE_CHANNELS stage whose table holds a curve per channel; a
-   * luminance layer is a STAGE_LUMINANCE stage with its curve in the table's first channel;
-   * a mix is a STAGE_MIX stage with a curve per component and, in `mix`, its matrices and
-   * offsets. `tables` holds one Float32Array per stage (RGBA texels: node values, then cell
-   * curvature terms; see domain.js). Those before `dirtyFrom` are unchanged since the
-   * previous call. `truncated` says that the viewer cannot take every stage.
+   * { stages: [{ kind, weights, mix, mask }], tables, dirtyFrom, truncated, unblurred }.
+   * A run of per-channel layers is one STAGE_CHANNELS stage whose table holds a curve per
+   * channel, and so is a single such layer under a mask; a luminance layer is a
+   * STAGE_LUMINANCE stage with its curve in the table's first channel; a mix is a STAGE_MIX
+   * stage with a curve per component and, in `mix`, its matrices and offsets; a mask layer
+   * is a STAGE_MASK stage with no table and, in `mask`, its operation. `tables` holds one
+   * Float32Array per stage (RGBA texels: node values, then cell curvature terms; see
+   * domain.js). Those before `dirtyFrom` are unchanged since they were last handed over.
+   * `truncated` says that the viewer cannot take every stage, and `unblurred` that some
+   * mask's blur could not be built: 'crowded' if only for want of room among the
+   * MAX_MASK_TEXTURES, 'unable' if the viewer could not make one, and otherwise false.
+   *
+   * `upTo` stops the program after that many layers. The viewer builds a blurred mask
+   * from the program for the layers down to it.
    */
-  program() {
+  program(upTo = this.stages.length) {
     const list = [];
     let run = null; // the per-channel stage that the current run will become
-    this.stages.forEach((stage, k) => {
+    const endRun = () => {
+      if (run) list.push(run);
+      run = null;
+    };
+    let unblurred = false;
+    for (let k = 0; k < upTo; k++) {
+      const stage = this.stages[k];
       if (stage.kind === 'channels') {
         run = { key: `${stage.id}:run`, layer: k, kind: STAGE_CHANNELS, values: stage.after.values };
+      } else if (stage.kind === 'solo') {
+        endRun();
+        list.push({ key: `${stage.id}:solo`, layer: k, kind: STAGE_CHANNELS, values: stage.solo.values });
       } else if (stage.kind === 'luminance') {
-        if (run) list.push(run);
-        run = null;
+        endRun();
         list.push({
           key: `${stage.id}:lum`, layer: k, kind: STAGE_LUMINANCE, values: [stage.lum.values],
           weights: stage.lum.weights,
         });
       } else if (stage.kind === 'mix') {
-        if (run) list.push(run);
-        run = null;
+        endRun();
         const { matrixIn, offsetIn, matrixOut, offsetOut } = stage.mix;
         list.push({
           key: `${stage.id}:mix`, layer: k, kind: STAGE_MIX, values: stage.mix.values,
           mix: { matrixIn, offsetIn, matrixOut, offsetOut },
         });
+      } else if (stage.kind === 'mask') {
+        endRun();
+        const { op, built, crowded } = stage.mask;
+        if (built === false && unblurred !== 'unable') unblurred = crowded ? 'crowded' : 'unable';
+        list.push({
+          key: `${stage.id}:mask`, layer: k, kind: STAGE_MASK,
+          mask: {
+            id: stage.id,
+            range: op.range,
+            weights: op.weights,
+            hue: op.hue,
+            invert: op.invert,
+            all: op.all,
+            // A mask that could not be built is shown as its selection alone.
+            sigma: isBlurredMask(op) && built !== false ? op.sigma : 0,
+          },
+        });
       }
-    });
-    if (run) list.push(run);
-    // Keep what the viewer can hold: so many stages, and so many mixes among them.
+    }
+    endRun();
+    // Keep what the viewer can hold: so many stages, and so many of each costly kind.
     let keep = Math.min(list.length, this.maxStages);
     let mixes = 0;
+    let masks = 0;
+    let textures = 0;
     for (let position = 0; position < keep; position++) {
-      if (list[position].kind === STAGE_MIX && ++mixes > MAX_MIX_STAGES) keep = position;
+      const { kind, mask } = list[position];
+      if (kind === STAGE_MIX && ++mixes > MAX_MIX_STAGES) keep = position;
+      if (kind === STAGE_MASK && (++masks > MAX_MASK_STAGES || (mask.sigma > 0 && ++textures > MAX_MASK_TEXTURES))) {
+        keep = position;
+      }
     }
     const truncated = keep < list.length;
     list.length = keep;
 
+    // A table needs filling again if its stage is new there, or its layer has been
+    // recomputed since (every recomputation makes a new stage object).
     let dirtyFrom = list.length;
     list.forEach((stage, position) => {
+      const source = this.stages[stage.layer];
       const previous = this.gpuStages[position];
-      if (previous && previous.key === stage.key && stage.layer < this.dirty) return;
+      if (previous && previous.key === stage.key && previous.source === source) return;
       dirtyFrom = Math.min(dirtyFrom, position);
+      this.gpuStages[position] = { key: stage.key, source };
+      if (stage.kind === STAGE_MASK) return;
       this.fillTable(this.tables[position] ??= new Float32Array(TABLE_WIDTH * TABLE_HEIGHT * 4), stage);
     });
-    this.gpuStages = list.map(({ key }) => ({ key }));
-    this.dirty = Infinity;
+    if (upTo === this.stages.length) this.gpuStages.length = list.length;
     if (list.length === 0) return null;
     return {
-      stages: list.map(({ kind, weights = [0, 0, 0], mix = null }) => ({ kind, weights, mix })),
+      stages: list.map(({ kind, weights = [0, 0, 0], mix = null, mask = null }) => ({ kind, weights, mix, mask })),
       tables: this.tables,
       dirtyFrom,
       truncated,
+      unblurred,
     };
   }
 

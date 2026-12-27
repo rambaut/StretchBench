@@ -4,7 +4,7 @@ import { chooseSaveTarget } from './io/save.js';
 import { Stack } from './stretch/stack.js';
 import { Pipeline } from './stretch/pipeline.js';
 import { History } from './stretch/history.js';
-import { measureLayers } from './stretch/measure.js';
+import { measureLayer } from './stretch/measure.js';
 import { parseStack, serialiseStack } from './stretch/serialise.js';
 import { levels } from './stretch/types/levels.js';
 import { EXPORT_FORMATS, exportImage } from './export/export.js';
@@ -28,6 +28,7 @@ const els = {
   error: $('error'),
   zoomLevel: $('zoom-level'),
   cursorReadout: $('cursor-readout'),
+  maskBadge: $('mask-badge'),
   imageSummary: $('image-summary'),
   imageInfo: $('image-info'),
   statsTable: $('stats-table'),
@@ -46,6 +47,11 @@ try {
     },
     onHover: showPixel,
     onClick: (point) => overlay?.click(point) ?? false,
+    onRestore: () => {
+      // Every mask has to be built again, which evaluating the stack from the top does.
+      pending.from = 0;
+      sync();
+    },
   });
   overlay = new SampleOverlay(els.viewport, viewer);
   if (query.get('dither') === '0') viewer.setDither(false);
@@ -59,11 +65,28 @@ try {
 // viewer and histograms for the panel. Changes are gathered up and applied once a frame.
 const stack = new Stack();
 const pipeline = new Pipeline();
-if (viewer) pipeline.maxStages = viewer.maxStages;
+if (viewer) {
+  pipeline.maxStages = viewer.maxStages;
+  // Blurred masks are built by the viewer, on the GPU.
+  pipeline.masks = { build: (request) => viewer.buildMask(request) };
+}
 const history = new History(stack, () => panel.updateHistory());
 const panel = new LayerPanel($('stretch'), {
-  stack, pipeline, history, overlay, sync, actions: { saveStack, loadStack: () => els.stackInput.click() },
+  stack,
+  pipeline,
+  history,
+  overlay,
+  sync,
+  showMask,
+  actions: { saveStack, loadStack: () => els.stackInput.click() },
 });
+
+/** Show the mask of a mask layer in place of the picture, or (null) the picture again. */
+function showMask(layer) {
+  viewer?.setShownMask(layer ? layer.id : null);
+  els.maskBadge.hidden = !layer;
+}
+els.maskBadge.addEventListener('click', () => panel.showMask(null));
 
 // A gesture, however many changes it makes, is one step to undo. Pointer-up is heard after
 // the control under the pointer has dealt with it.
@@ -87,12 +110,14 @@ function sync() {
   const { from, structural } = pending;
   pending.from = Infinity;
   pending.structural = false;
-  // Layers that take measurements from the picture need them before they can be evaluated.
-  measureLayers(stack.layers, state.image, from);
-  pipeline.update(stack.layers, from);
+  // A layer that takes measurements from the picture needs them before it can be
+  // evaluated, and can take them once the layers above it have been.
+  const { layers } = stack;
+  const readMask = (id, indices) => viewer.readMask(id, indices);
+  pipeline.update(layers, from, (k) => measureLayer(layers, k, state.image, readMask));
   const program = pipeline.program();
   viewer.setTransfer(program);
-  panel.update(from, structural, !!program?.truncated);
+  panel.update(from, structural, { truncated: !!program?.truncated, unblurred: program?.unblurred || false });
 }
 
 /** Start a new image off with one Levels layer fitted to it, so that it is visible. */
@@ -407,8 +432,8 @@ window.addEventListener('drop', (event) => {
 });
 
 window.addEventListener('keydown', (event) => {
-  // Escape puts an end to placing samples, wherever the focus is.
-  if (event.key === 'Escape' && overlay?.stopPlacing()) return;
+  // Escape puts an end to placing samples, or to looking at a mask, wherever the focus is.
+  if (event.key === 'Escape' && (overlay?.stopPlacing() || panel.showMask(null))) return;
   const key = event.key.toLowerCase();
   const command = (event.metaKey || event.ctrlKey) && !event.altKey;
   // In a text field keys belong to the text, except that undo and redo act on the stack
