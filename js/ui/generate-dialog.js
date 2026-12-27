@@ -222,7 +222,7 @@ export class GenerateDialog {
 
   /** What was measured, in words. */
   describe() {
-    const { background, noise, coverage, stars, skyless, faint, looksStretched, empty } = this.analysis;
+    const { background, noise, coverage, stars, core, skyless, faint, looksStretched, empty } = this.analysis;
     if (empty) {
       this.found.textContent = 'There is nothing in this image to measure.';
       this.warning.hidden = true;
@@ -230,7 +230,9 @@ export class GenerateDialog {
     }
     const levels = background.map(formatSample).join(', ');
     const scatter = formatSample(Math.max(...noise));
-    const object = faint ? 'Little stands out from it' : `The object fills ${formatPercent(coverage)} of the frame`;
+    // (Its brightest part that is wider than a star: the core that a galaxy's stack keeps.)
+    const object = faint ? 'Little stands out from it'
+      : `The object fills ${formatPercent(coverage)} of the frame${core ? ` and reaches ${formatSample(core.level)}` : ''}`;
     this.found.textContent = `Background ${levels}, noise ${scatter}. ${object}. `
       + `${stars.present ? 'Stars were found.' : 'No stars were found.'}`;
     const notes = [];

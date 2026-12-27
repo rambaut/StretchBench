@@ -23,6 +23,9 @@
 //               and hold the pixels' own values.
 //   stars       whether the picture has stars in it: small, sharp peaks are counted in
 //               tiles spread over the frame.
+//   core        the brightest part of the picture that is wider than a star, such as the
+//               middle of a galaxy: where it is and how bright. Its pixels are a set to
+//               follow too.
 //
 // Nothing here touches the page: it is given an image as loaded (see io/load.js) and
 // returns numbers.
@@ -72,6 +75,15 @@ const STAR_RING = 6; // pixels from a star's peak at which it has faded: its sur
 const STAR_INNER = 3; // and at which it must be well on the way
 /** Stars to the megapixel from which a picture is taken to have stars. */
 const STARS_PRESENT = 40;
+
+const CORE_BLOCK = 32; // pixels each way: wider than a star that is not burnt out
+const CORE_FINER = [8, 4]; // the blocks by which the brightest part of that block is closed in on
+const CORE_PEAK = 4; // the pixels of the last block that are taken for the peak: its brightest
+const CORE_TRIES = 8; // the brightest places to try
+/** From here up a peak is burnt out: a star, or a core with nothing left in it to keep. */
+const CORE_BURNT = 0.95;
+/** Sigmas of noise above the background that a core must reach. */
+const CORE_SIGMAS = 20;
 
 const cache = new WeakMap();
 
@@ -350,6 +362,106 @@ function findStars(image) {
   return { count, area, density, present: density >= STARS_PRESENT };
 }
 
+/**
+ * The brightest part of the image that is wider than a star: the middle of a galaxy, say.
+ * The image is taken in blocks of CORE_BLOCK pixels, each by the median of its pixels,
+ * which a star does not move unless it is bright enough to be burnt out. The brightest
+ * block that stands above its neighbours is closed in on by smaller blocks, down to the
+ * few pixels of the peak. `sky` and `sigma` are the level and the noise of the
+ * background. A pixel counts by its highest channel, which is the one that reaches white
+ * first.
+ *
+ * Returns { x, y (the middle of the peak), level (of the peak: the brightest few pixels of
+ * the last block, of which the middle one is taken, so that one bad pixel is not the
+ * peak), around (the level of the block it is in), pixels (the peak's, as indices into a
+ * channel) }, or null if there is none.
+ */
+function findCore(image, sky, sigma) {
+  const { width, height, channels, data } = image;
+  const pixels = width * height;
+  const across = Math.floor(width / CORE_BLOCK);
+  const down = Math.floor(height / CORE_BLOCK);
+  if (across < 3 || down < 3) return null;
+  const scratch = new Float32Array(64);
+  const valueAt = (at) => {
+    let v = data[at];
+    for (let c = 1; c < channels; c++) {
+      const other = data[c * pixels + at];
+      if (other > v) v = other;
+    }
+    return v > 0 ? v : 0; // also maps NaN to 0
+  };
+  /** The median of a block, from a grid of its pixels. */
+  const median = (x0, y0, size) => {
+    const step = Math.max(1, Math.round(size / 6));
+    let k = 0;
+    for (let y = y0; y < y0 + size; y += step) {
+      for (let x = x0; x < x0 + size; x += step) scratch[k++] = valueAt(y * width + x);
+    }
+    return scratch.subarray(0, k).sort()[k >> 1];
+  };
+  const blocks = new Float32Array(across * down);
+  for (let by = 0; by < down; by++) {
+    for (let bx = 0; bx < across; bx++) blocks[by * across + bx] = median(bx * CORE_BLOCK, by * CORE_BLOCK, CORE_BLOCK);
+  }
+  // The blocks that stand above the background and are no lower than any neighbour: the
+  // glow about a bright star is brighter still towards the star, so is passed over.
+  const least = sky + 3 * sigma;
+  const peaks = [];
+  for (let by = 1; by < down - 1; by++) {
+    for (let bx = 1; bx < across - 1; bx++) {
+      const here = by * across + bx;
+      const v = blocks[here];
+      if (!(v > least)) continue;
+      let highest = true;
+      for (let dy = -1; dy <= 1 && highest; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const other = here + dy * across + dx;
+          if (other !== here && (other < here ? blocks[other] >= v : blocks[other] > v)) {
+            highest = false;
+            break;
+          }
+        }
+      }
+      if (highest) peaks.push(here);
+    }
+  }
+  peaks.sort((a, b) => blocks[b] - blocks[a]);
+  for (const block of peaks.slice(0, CORE_TRIES)) {
+    let x = (block % across) * CORE_BLOCK;
+    let y = Math.floor(block / across) * CORE_BLOCK;
+    let size = CORE_BLOCK;
+    for (const finer of CORE_FINER) {
+      // The brightest smaller block in or beside the one found so far.
+      const x0 = Math.max(0, x - size);
+      const y0 = Math.max(0, y - size);
+      const x1 = Math.min(width, x + 2 * size) - finer;
+      const y1 = Math.min(height, y + 2 * size) - finer;
+      let best = -1;
+      for (let yy = y0; yy <= y1; yy += finer) {
+        for (let xx = x0; xx <= x1; xx += finer) {
+          const v = median(xx, yy, finer);
+          if (v > best) {
+            best = v;
+            x = xx;
+            y = yy;
+          }
+        }
+      }
+      size = finer;
+    }
+    const members = [];
+    for (let yy = y; yy < y + size; yy++) {
+      for (let xx = x; xx < x + size; xx++) members.push(yy * width + xx);
+    }
+    const peak = members.sort((a, b) => valueAt(b) - valueAt(a)).slice(0, CORE_PEAK);
+    const level = valueAt(peak[CORE_PEAK >> 1]);
+    if (level >= CORE_BURNT || level - sky < CORE_SIGMAS * sigma) continue;
+    return { x: x + size / 2, y: y + size / 2, level, around: blocks[block], pixels: peak };
+  }
+  return null;
+}
+
 function analyse(image) {
   const { width, height, channels } = image;
   const { n, raw, smooth } = takeSample(image);
@@ -361,7 +473,7 @@ function analyse(image) {
       width, height, channels, empty: true, blur,
       background: each.map(() => 0), noise: each.map(() => MIN_NOISE), floor: each.map(() => 0),
       peak: each.map(() => 0), coverage: 0, skyless: false, faint: true, looksStretched: false,
-      stars: { count: 0, area: 0, density: 0, present: false }, probe: null,
+      stars: { count: 0, area: 0, density: 0, present: false }, core: null, probe: null,
     };
   }
 
@@ -440,7 +552,10 @@ function analyse(image) {
     const channelOrder = ranked(channelObject[c], smooth[c]);
     for (const part of parts) groups.push(band(channelObject[c], smooth[c], channelOrder, PARTS[part], SET_SIZE));
   }
-  const total = groups.reduce((sum, group) => sum + group.length, 0);
+  // The core's pixels come last. They are not of the sample: they are taken as they are.
+  const core = findCore(image, Math.max(...background), Math.max(...noise));
+  const sampled = groups.reduce((sum, group) => sum + group.length, 0);
+  const total = sampled + (core ? core.pixels.length : 0);
   const planes = each.map(() => new Float64Array(total));
   const ranges = [];
   let at = 0;
@@ -453,11 +568,22 @@ function analyse(image) {
     ranges.push([at, at + group.length]);
     at += group.length;
   }
+  if (core) {
+    const pixels = width * height;
+    for (let c = 0; c < channels; c++) {
+      // As a stack takes them: within 0 to 1.
+      core.pixels.forEach((pixel, i) => {
+        planes[c][sampled + i] = Math.min(1, Math.max(0, image.data[c * pixels + pixel] || 0));
+      });
+    }
+  }
   const named = (first) => Object.fromEntries(parts.map((part, i) => [part, ranges[first + i]]));
   const sets = {
     background: ranges[0],
     all: named(1),
     channel: each.map((c) => named(1 + parts.length * (c + 1))),
+    /** The peak of the core, if there is one. */
+    core: core ? [sampled, total] : null,
   };
 
   return {
@@ -477,6 +603,8 @@ function analyse(image) {
     /** The background is too bright for data that has not been stretched. */
     looksStretched: Math.max(...background) > 0.08,
     stars: findStars(image),
+    /** The brightest part that is wider than a star, or null: { x, y, level, around }. */
+    core: core && { x: core.x, y: core.y, level: core.level, around: core.around },
     /** A blur, in image pixels, that softens a mask without losing its shape. */
     blur,
     /** The pixels to follow: their values per channel, and where each set of them is. */
