@@ -52,21 +52,30 @@
     </main>
 
     <aside class="panel" aria-label="Controls">
-      <h1>StretchBench</h1>
+      <header class="panel-header">
+        <h1>StretchBench</h1>
+        <div id="stack-tools" class="section-tools" role="group" aria-label="Stack"></div>
+      </header>
 
-      <details class="section" open>
-        <summary><h2>Image</h2></summary>
-        <dl id="image-info" class="info">
-          <dd class="placeholder">No image loaded</dd>
-        </dl>
-      </details>
+      <div class="panel-body">
+        <details class="section" open>
+          <summary><h2>Image</h2></summary>
+          <dl id="image-info" class="info">
+            <dd class="placeholder">No image loaded</dd>
+          </dl>
+        </details>
 
-      <section id="stretch" class="section"></section>
+        <section id="layers-section" class="section"></section>
 
-      <details id="stats-section" class="section" hidden>
-        <summary><h2>Statistics</h2></summary>
-        <table id="stats-table" class="stats"></table>
-      </details>
+        <details id="results-section" class="section" open hidden>
+          <summary><h2>Results</h2></summary>
+        </details>
+
+        <details id="stats-section" class="section" hidden>
+          <summary><h2>Statistics</h2></summary>
+          <table id="stats-table" class="stats"></table>
+        </details>
+      </div>
     </aside>
   </div>
 

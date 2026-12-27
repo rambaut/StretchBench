@@ -71,7 +71,7 @@ if (viewer) {
   pipeline.masks = { build: (request) => viewer.buildMask(request) };
 }
 const history = new History(stack, () => panel.updateHistory());
-const panel = new LayerPanel($('stretch'), {
+const panel = new LayerPanel($('layers-section'), {
   stack,
   pipeline,
   history,
@@ -79,6 +79,8 @@ const panel = new LayerPanel($('stretch'), {
   sync,
   showMask,
   actions: { saveStack, loadStack: () => els.stackInput.click() },
+  tools: $('stack-tools'),
+  results: $('results-section'),
 });
 
 /** Show the mask of a mask layer in place of the picture, or (null) the picture again. */

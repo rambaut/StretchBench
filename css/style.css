@@ -317,22 +317,36 @@ code {
 
 /* --- Control panel ---------------------------------------------------------- */
 
+/* The title bar stays where it is, with the buttons that act on the whole stack; what is
+   under it scrolls. */
 .panel {
-  overflow-y: auto;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
   background: var(--surface);
   border-left: 1px solid var(--border);
 }
 
-.panel h1 {
+.panel-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   height: 40px;
-  margin: 0;
   padding: 0 14px;
   border-bottom: 1px solid var(--border);
+}
+
+.panel h1 {
+  margin: 0;
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.panel-body {
+  overflow-y: auto;
 }
 
 .panel .section {
@@ -450,10 +464,6 @@ details.section[open] > summary {
 .layers {
   display: grid;
   gap: 8px;
-}
-
-.layers:not(:empty) {
-  margin-bottom: 8px;
 }
 
 .layer {
@@ -624,8 +634,9 @@ button.layer-title {
   opacity: 0.45;
 }
 
-.result .layer-header {
-  padding-left: 10px;
+/* The card of the Results section, which is named by the section. */
+.result .layer-body {
+  padding-top: 8px;
 }
 
 .result h3:not(:first-child) {
@@ -635,6 +646,12 @@ button.layer-title {
 .result-note {
   margin: 4px 0 0;
   color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* Under the layers: what of the stack the screen cannot show. */
+.stack-note {
+  margin: 8px 0 0;
   font-size: 11px;
 }
 

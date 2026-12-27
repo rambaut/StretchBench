@@ -1,5 +1,7 @@
-// The Stretch section of the control panel: one card per layer, in the order the layers
-// are applied, followed by a card showing the result of the whole stack.
+// The Layers section of the control panel: one card per layer, in the order the layers are
+// applied. After it, in the Results section, which can be closed, is a card showing the
+// result of the whole stack. The buttons that act on the whole stack (undo, redo, its menu
+// and Add layer) go in the panel's title bar, which stays in view while the cards scroll.
 
 import { HistogramView } from './histogram-view.js';
 import { button, el } from './fields.js';
@@ -80,13 +82,15 @@ function bulk(summary) {
 export class LayerPanel {
   /**
    * @param {HTMLElement} root
-   * @param {{ stack, pipeline, history, overlay, sync: () => void, showMask: (layer) => void, actions: { saveStack, loadStack } }} context
+   * @param {{ stack, pipeline, history, overlay, sync: () => void, showMask: (layer) => void, actions: { saveStack, loadStack }, tools: HTMLElement, results: HTMLDetailsElement }} context
    *   `sync` brings the pipeline up to date with the stack immediately, for code that needs
    *   to read from it. `overlay` shows the samples of a sample-stretch layer on the image.
    *   `showMask` puts the mask of a mask layer on the screen in place of the picture, or
-   *   (given null) the picture back.
+   *   (given null) the picture back. `tools` is where the stack's buttons are put: an
+   *   element of the panel's title bar. `results` is the section, which the user can
+   *   close, that the card showing the result of the stack is put in.
    */
-  constructor(root, { stack, pipeline, history, overlay, sync, showMask = () => {}, actions }) {
+  constructor(root, { stack, pipeline, history, overlay, sync, showMask = () => {}, actions, tools, results }) {
     this.stack = stack;
     this.pipeline = pipeline;
     this.history = history;
@@ -121,13 +125,20 @@ export class LayerPanel {
     this.empty = el('p', {
       class: 'placeholder', hidden: true, textContent: 'No layers: the image is shown as it is.',
     });
+    // What of the stack the screen cannot show. It is said under the layers it concerns,
+    // where it is seen whether or not the results are open.
+    this.warning = el('p', { class: 'stack-note warning-note', hidden: true });
     this.result = this.createResult();
+    this.results = results;
+    tools.append(this.undoButton, this.redoButton, this.moreButton, this.addButton);
     root.append(
-      el('div', { class: 'section-header' },
-        el('h2', { textContent: 'Stretch' }),
-        el('div', { class: 'section-tools' },
-          this.undoButton, this.redoButton, this.moreButton, this.addButton)),
-      this.list, this.empty, this.result.element);
+      el('div', { class: 'section-header' }, el('h2', { textContent: 'Layers' })),
+      this.list, this.warning, this.empty);
+    results.append(this.result.element);
+    // Nothing is worked out for the results while they are closed, so it is as they open.
+    results.addEventListener('toggle', () => {
+      if (results.open && this.ready) this.result.refresh();
+    });
   }
 
   // --- Reading the pipeline -----------------------------------------------
@@ -397,7 +408,7 @@ export class LayerPanel {
     event.preventDefault();
     const { list, stack } = this;
     const handle = event.currentTarget;
-    const scroller = list.closest('.panel') ?? document.scrollingElement;
+    const scroller = list.closest('.panel-body') ?? document.scrollingElement;
     const startY = event.clientY;
     let drag = null; // set once the pointer has moved far enough to pick the card up
 
@@ -475,12 +486,11 @@ export class LayerPanel {
     const transfer = new HistogramView({ height: 110 });
     transfer.source = this.sourceAt(() => 0);
     const clipping = el('p', { class: 'result-note' });
-    const warning = el('p', { class: 'result-note warning-note', hidden: true });
     const transferTitle = el('h3');
-    const element = el('article', { class: 'layer result', hidden: true },
-      el('header', { class: 'layer-header' }, el('span', { class: 'layer-title', textContent: 'Result' })),
+    // The section it is put in gives it its name.
+    const element = el('article', { class: 'layer result' },
       el('div', { class: 'layer-body' },
-        el('h3', { textContent: 'Output histogram' }), output.element, clipping, warning,
+        el('h3', { textContent: 'Output histogram' }), output.element, clipping,
         transferTitle, transfer.element));
 
     return {
@@ -516,17 +526,6 @@ export class LayerPanel {
         const worst = (key) => Math.max(...clipped.map((c) => c[key]));
         clipping.textContent =
           `Clipped to black ${formatPercent(worst('black'))} · to white ${formatPercent(worst('white'))}`;
-        warning.hidden = !this.truncated && !this.unblurred;
-        if (this.truncated) {
-          warning.textContent = 'There are more luminance, colour and mask layers than this graphics card can '
-            + 'show: the last layers are missing from the picture. Exported images include them.';
-        } else if (this.unblurred === 'crowded') {
-          warning.textContent = `Only ${MAX_MASK_TEXTURES} blurred masks can be shown at once: the picture and the `
-            + 'histograms use the ones further down without their blur. Exported images have it.';
-        } else if (this.unblurred) {
-          warning.textContent = 'This graphics card cannot blur a mask, so the picture and the histograms '
-            + 'use masks without their blur. Exported images have it.';
-        }
         output.draw();
         transfer.draw();
       },
@@ -540,7 +539,7 @@ export class LayerPanel {
     this.ready = ready;
     this.addButton.disabled = !ready;
     this.moreButton.disabled = !ready;
-    this.result.element.hidden = !ready;
+    this.results.hidden = !ready;
     this.updateHistory();
   }
 
@@ -606,9 +605,27 @@ export class LayerPanel {
       if (structural || index >= from) card?.editor.refreshHeader?.();
       if ((structural || index >= from) && !layer.collapsed) card?.editor.refresh();
     });
-    if (this.ready) this.result.refresh();
+    this.updateWarning();
+    // The results are not worked out while their section is closed.
+    if (this.ready && this.results.open) this.result.refresh();
     this.syncOverlay();
     this.updateHistory();
+  }
+
+  /** Say, under the layers, what of the stack the screen cannot show. */
+  updateWarning() {
+    const { warning } = this;
+    warning.hidden = !this.truncated && !this.unblurred;
+    if (this.truncated) {
+      warning.textContent = 'There are more luminance, colour and mask layers than this graphics card can '
+        + 'show: the last layers are missing from the picture. Exported images include them.';
+    } else if (this.unblurred === 'crowded') {
+      warning.textContent = `Only ${MAX_MASK_TEXTURES} blurred masks can be shown at once: the picture and the `
+        + 'histograms use the ones further down without their blur. Exported images have it.';
+    } else if (this.unblurred) {
+      warning.textContent = 'This graphics card cannot blur a mask, so the picture and the histograms '
+        + 'use masks without their blur. Exported images have it.';
+    }
   }
 
   /**
