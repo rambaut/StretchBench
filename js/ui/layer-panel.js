@@ -130,9 +130,18 @@ export class LayerPanel {
     this.warning = el('p', { class: 'stack-note warning-note', hidden: true });
     this.result = this.createResult();
     this.results = results;
+    // Opening and closing every card at once, beside the section's heading.
+    const fold = (label, title, collapsed) => el('button', {
+      type: 'button', class: 'tool-button', textContent: label, title, disabled: true,
+      onclick: () => stack.setAllCollapsed(collapsed),
+    });
+    this.expandButton = fold('Expand all', 'Open every layer’s card to show its controls', false);
+    this.collapseButton = fold('Collapse all', 'Close every layer’s card, down to its title line', true);
     tools.append(this.undoButton, this.redoButton, this.moreButton, this.addButton);
     root.append(
-      el('div', { class: 'section-header' }, el('h2', { textContent: 'Layers' })),
+      el('div', { class: 'section-header' },
+        el('h2', { textContent: 'Layers' }),
+        el('div', { class: 'section-tools' }, this.expandButton, this.collapseButton)),
       this.list, this.warning, this.empty);
     results.append(this.result.element);
     // Nothing is worked out for the results while they are closed, so it is as they open.
@@ -541,6 +550,14 @@ export class LayerPanel {
     this.moreButton.disabled = !ready;
     this.results.hidden = !ready;
     this.updateHistory();
+    this.updateFolding();
+  }
+
+  /** Expand all and Collapse all have something to do only while some card is the other way. */
+  updateFolding() {
+    const { layers } = this.stack;
+    this.expandButton.disabled = !this.ready || !layers.some((layer) => layer.collapsed);
+    this.collapseButton.disabled = !this.ready || !layers.some((layer) => !layer.collapsed);
   }
 
   /** Bring the undo and redo buttons in line with the history. */
@@ -606,6 +623,7 @@ export class LayerPanel {
       if ((structural || index >= from) && !layer.collapsed) card?.editor.refresh();
     });
     this.updateWarning();
+    this.updateFolding();
     // The results are not worked out while their section is closed.
     if (this.ready && this.results.open) this.result.refresh();
     this.syncOverlay();

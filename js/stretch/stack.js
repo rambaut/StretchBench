@@ -124,6 +124,13 @@ export class Stack {
     this.emit(this.layers.length, true);
   }
 
+  /** Collapse every layer's card, or open every one. */
+  setAllCollapsed(collapsed) {
+    if (this.layers.every((layer) => layer.collapsed === collapsed)) return;
+    for (const layer of this.layers) layer.collapsed = collapsed;
+    this.emit(this.layers.length, true);
+  }
+
   /**
    * Choose what the layer works on and its controls edit: 'all' is every channel with one
    * setting, a channel index gives that channel its own settings, 'luminance' applies the

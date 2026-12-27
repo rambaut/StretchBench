@@ -387,6 +387,12 @@ code {
   margin-left: 6px;
 }
 
+/* Small buttons beside a section's heading, which they must not make any taller. */
+.section-header .section-tools {
+  margin: -2px 0;
+  font-size: 10.5px;
+}
+
 details.section > summary {
   display: flex;
   align-items: center;
@@ -710,9 +716,14 @@ button.layer-title {
   cursor: pointer;
 }
 
-.tool-button:hover {
+.tool-button:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--text);
+}
+
+.tool-button:disabled {
+  color: var(--text-faint);
+  cursor: default;
 }
 
 .tool-button[aria-pressed="true"] {
