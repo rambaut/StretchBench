@@ -434,8 +434,20 @@ export class Pipeline {
    * is then built by `masks`, which gives back the samples' weights in it; without that,
    * the selection stands in unblurred. Only MAX_MASK_TEXTURES blurred masks are built at
    * once: the ones nearest the top of the stack.
+   *
+   * An Unmask layer (a `bare` mask) has no card to count anything for: it only puts an
+   * end to the weights.
    */
   maskStage(layer, op, before, k, layers) {
+    if (op.bare) {
+      return this.stages[k] = {
+        id: layer.id,
+        kind: 'mask',
+        lum: null,
+        mask: { op, hues: null, coverage: 1, built: null, crowded: false },
+        after: { ...before, mask: null },
+      };
+    }
     const n = before.samples[0].length;
     const colour = this.channels === 3;
     const buffers = this.buffersFor(layer);
@@ -767,11 +779,12 @@ export class Pipeline {
    * channel, and so is a single such layer under a mask; a luminance layer is a
    * STAGE_LUMINANCE stage with its curve in the table's first channel; a mix is a STAGE_MIX
    * stage with a curve per component and, in `mix`, its matrices and offsets; a mask layer
-   * is a STAGE_MASK stage with no table and, in `mask`, its operation. `soft` says that the
-   * stage clips softly (see apply.js; for a run, that its last layer does). `tables` holds
-   * one Float32Array per stage (RGBA texels: node values, then cell curvature terms; see
-   * domain.js), filled between the nodes of the stage's `span`, which is as far as the
-   * stage can be asked, and for one node more either way, where the end values are held.
+   * (or an Unmask layer, which is a mask of everything) is a STAGE_MASK stage with no table
+   * and, in `mask`, its operation. `soft` says that the stage clips softly (see apply.js;
+   * for a run, that its last layer does). `tables` holds one Float32Array per stage (RGBA
+   * texels: node values, then cell curvature terms; see domain.js), filled between the
+   * nodes of the stage's `span`, which is as far as the stage can be asked, and for one
+   * node more either way, where the end values are held.
    * Those before `dirtyFrom` are unchanged since they were last handed over.
    * `truncated` says that the viewer cannot take every stage, and `unblurred` that some
    * mask's blur could not be built: 'crowded' if only for want of room among the
@@ -830,7 +843,8 @@ export class Pipeline {
       }
     }
     endRun();
-    // Keep what the viewer can hold: so many stages, and so many of each costly kind.
+    // Keep what the viewer can hold: so many stages, and so many of each costly kind. A
+    // mask that selects everything costs nothing.
     let keep = Math.min(list.length, this.maxStages);
     let mixes = 0;
     let masks = 0;
@@ -838,7 +852,8 @@ export class Pipeline {
     for (let position = 0; position < keep; position++) {
       const { kind, mask } = list[position];
       if (kind === STAGE_MIX && ++mixes > MAX_MIX_STAGES) keep = position;
-      if (kind === STAGE_MASK && (++masks > MAX_MASK_STAGES || (mask.sigma > 0 && ++textures > MAX_MASK_TEXTURES))) {
+      if (kind === STAGE_MASK && !mask.all
+        && (++masks > MAX_MASK_STAGES || (mask.sigma > 0 && ++textures > MAX_MASK_TEXTURES))) {
         keep = position;
       }
     }

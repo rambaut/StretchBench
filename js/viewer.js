@@ -53,7 +53,9 @@ uniform int uShowStage;        // a mask stage whose mask is shown in place of t
 uniform int uStageCount;
 uniform int uStageKind[${MAX_STAGES}];
 uniform int uStageSoft[${MAX_STAGES}];     // whether the stage clips softly (see stretch/apply.js)
-uniform vec3 uStageWeights[${MAX_STAGES}]; // luminance weights; for a mix or a mask, x is its index below
+// Luminance weights; for a mix or a mask, x is its index below, or -1 for a mask that
+// selects everything, which is no mask at all and has no settings to find.
+uniform vec3 uStageWeights[${MAX_STAGES}];
 uniform mat3 uMixIn[${MAX_MIX_STAGES}];
 uniform vec3 uMixInOffset[${MAX_MIX_STAGES}];
 uniform mat3 uMixOut[${MAX_MIX_STAGES}];
@@ -62,7 +64,7 @@ uniform vec4 uMaskRange[${MAX_MASK_STAGES}];
 uniform vec3 uMaskWeights[${MAX_MASK_STAGES}];
 uniform vec4 uMaskHue[${MAX_MASK_STAGES}];
 // x: limited to hues; y: inverted; z: where the mask is found: the number of its texture,
-// -1 if it is the selection alone, worked out here, or -2 if it selects everything.
+// or -1 if it is the selection alone, worked out here.
 uniform ivec3 uMaskOptions[${MAX_MASK_STAGES}];
 uniform float uDither;         // dither amplitude in output units, or 0
 uniform float uViewportHeight; // device pixels
@@ -118,10 +120,13 @@ vec3 stretch(vec3 rgb, vec2 at) {
     if (kind == ${STAGE_MASK}) {
       // From here on the layers are applied as far as this mask says.
       int index = int(uStageWeights[stage].x);
-      int source = uMaskOptions[index].z;
       bool building = uMode == ${MODE_SELECT} && stage == uStageCount - 1;
-      masked = source != -2;
-      m = !masked ? 1.0 : (source < 0 || building) ? maskSelect(rgb, index) : maskLookup(source, at);
+      masked = index >= 0;
+      m = 1.0;
+      if (masked) {
+        int source = uMaskOptions[index].z;
+        m = (source < 0 || building) ? maskSelect(rgb, index) : maskLookup(source, at);
+      }
       if (building || stage == uShowStage) return vec3(m);
       continue;
     }
@@ -656,9 +661,14 @@ export class Viewer {
         mixes.push(stage.mix);
       } else if (stage.kind === STAGE_MASK) {
         const { mask } = stage;
-        let source = mask.all ? -2 : -1;
+        if (mask.all) {
+          // No mask at all: it takes none of the places that masks have for their settings.
+          weights.push(-1, 0, 0);
+          return;
+        }
+        let source = -1;
         const record = this.masks.get(mask.id);
-        if (!mask.all && mask.sigma > 0 && record?.ready && !(building && position === stages.length - 1)) {
+        if (mask.sigma > 0 && record?.ready && !(building && position === stages.length - 1)) {
           source = textures.length;
           textures.push(record);
         }

@@ -14,6 +14,8 @@
 //   modes               what the layer can work on (see stack.js)
 //   measures            true if it needs `layer.measured` (see ../measure.js)
 //   readsLuminance      true if it reads the pixel's luminance whatever its mode
+//   setsMask            true if it changes nothing itself, but decides where the layers
+//                       after it act (see ../mask.js)
 //
 // The controls for each type live in js/ui/.
 
@@ -22,5 +24,6 @@ import { curves } from './curves.js';
 import { ghs } from './ghs.js';
 import { samples } from './samples.js';
 import { mask } from './mask.js';
+import { unmask } from './unmask.js';
 
-export const layerTypes = { levels, curves, ghs, samples, mask };
+export const layerTypes = { levels, curves, ghs, samples, mask, unmask };

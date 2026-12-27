@@ -9,6 +9,7 @@ import { curvesEditor } from './curves-editor.js';
 import { ghsEditor } from './ghs-editor.js';
 import { samplesEditor } from './samples-editor.js';
 import { maskEditor } from './mask-editor.js';
+import { unmaskEditor } from './unmask-editor.js';
 import { layerTypes } from '../stretch/types/index.js';
 import { applyToPixel, compileStack, isLuminance, isSoft } from '../stretch/apply.js';
 import { MAX_MASK_TEXTURES } from '../stretch/pipeline.js';
@@ -16,6 +17,7 @@ import { formatPercent } from '../format.js';
 
 const EDITORS = {
   levels: levelsEditor, curves: curvesEditor, ghs: ghsEditor, samples: samplesEditor, mask: maskEditor,
+  unmask: unmaskEditor,
 };
 
 // Histogram fills are added together, so where the three channels overlap they sum to grey.
@@ -233,7 +235,7 @@ export class LayerPanel {
         stack.setParams(layer.id, patch);
       },
       setEachParams: (patches) => stack.setEachParams(layer.id, patches),
-      source: this.sourceAt(() => stack.indexOf(layer.id), layer, layer.type === 'mask'),
+      source: this.sourceAt(() => stack.indexOf(layer.id), layer, !!type.setsMask),
       channels: () => stack.channels,
       index: () => stack.indexOf(layer.id),
       sync: () => this.sync(),
@@ -332,8 +334,8 @@ export class LayerPanel {
               action: () => stack.setWeights(layer.id, 'equal'),
             });
         }
-        if (layer.type !== 'mask') {
-          // A mask changes nothing, so has nothing to clip.
+        if (!type.setsMask) {
+          // A layer that only sets the mask changes nothing, so has nothing to clip.
           items.push(
             { separator: true },
             { label: 'Clip to 0–1', checked: !isSoft(layer), action: () => stack.setClip(layer.id, 'hard') },
@@ -597,7 +599,7 @@ export class LayerPanel {
     // A layer's own controls change with its parameters; later layers see new input.
     layers.forEach((layer, index) => {
       const card = this.cards.get(layer.id);
-      card?.setMasked(layer.enabled && layer.type !== 'mask' && this.pipeline.isMasked(index));
+      card?.setMasked(layer.enabled && !layerTypes[layer.type].setsMask && this.pipeline.isMasked(index));
       if ((structural || index >= from) && !layer.collapsed) card?.editor.refresh();
     });
     if (this.ready) this.result.refresh();

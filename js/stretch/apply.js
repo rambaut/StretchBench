@@ -19,7 +19,8 @@
 //              operation: each leaves a pixel of weight 0 alone and otherwise gives
 //              old + weight × (new − old). The weight is `select` of the pixel as it is
 //              now, blurred across the picture if `sigma` is not 0; `all` says that every
-//              pixel is selected in full, which is no mask at all.
+//              pixel is selected in full, which is no mask at all. An Unmask layer is
+//              such a mask, and nothing else.
 //
 // Clipping. The picture is clamped to [0, 1] on the way in. After that each layer clips in
 // the way it was asked to (`soft` on its operation):

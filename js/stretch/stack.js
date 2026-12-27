@@ -14,7 +14,8 @@
 //            the layers after it, and only the finished picture is clipped (see apply.js)
 // A layer of a type that measures the image also carries `measured` (see measure.js),
 // which follows from the rest and is not part of a snapshot. A Mask layer (types/mask.js)
-// changes nothing itself but decides where the layers after it act, until the next one.
+// changes nothing itself but decides where the layers after it act, until the next one or
+// an Unmask layer (types/unmask.js), which has no parameters at all.
 
 import { layerTypes } from './types/index.js';
 

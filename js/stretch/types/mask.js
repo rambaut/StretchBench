@@ -3,8 +3,8 @@
 // The layer changes nothing itself. It looks at the picture as it arrives and gives every
 // pixel a weight (see ../mask.js): by its level, by its hue if asked, and softened by a
 // blur. The layers below it are applied through that mask, until the next Mask layer,
-// which replaces it. A mask that selects everything is no mask at all, so a Mask layer
-// left as it comes puts an end to the one above.
+// which replaces it, or an Unmask layer (unmask.js), which ends it. A mask that selects
+// everything is no mask at all, so a Mask layer left as it comes ends the one above too.
 
 import { BLUR_MAX, selection } from '../mask.js';
 import { weightsOf } from '../weights.js';
@@ -22,6 +22,8 @@ export const mask = {
   modes: ['rgb'],
   /** It reads the pixel's luminance, so the choice of luminance applies. */
   readsLuminance: true,
+  /** It decides where the layers after it act, and changes nothing itself. */
+  setsMask: true,
 
   /**
    * range: the levels [a, b, c, d] between which the selection rises from 0 (at a) to 1

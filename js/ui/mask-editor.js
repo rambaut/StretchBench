@@ -293,7 +293,7 @@ export function maskEditor(ctx) {
       } else if (info) {
         notes.push(info.coverage > 0
           ? `The mask covers ${formatPercent(info.coverage)} of the picture. The layers below act only `
-            + 'there, until the next Mask layer.'
+            + 'there, until the next Mask or Unmask layer.'
           : 'Nothing is selected, so the layers below do nothing.');
         if (info.built === false) {
           notes.push(info.crowded
