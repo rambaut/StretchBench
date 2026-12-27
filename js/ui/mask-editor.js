@@ -1,6 +1,7 @@
 // Controls for a Mask layer: the range of levels it selects, drawn over the histogram of
 // those levels and dragged by its four corners; an optional range of hues; a blur; and a
-// button that puts the mask itself on the screen.
+// button that puts the mask itself on the screen. What the mask does with the mask above
+// is chosen in the card's title line, where it shows while the card is closed.
 
 import { HistogramView } from './histogram-view.js';
 import { button, el, numberField, sliderField } from './fields.js';
@@ -19,16 +20,66 @@ const EDGES = [
   { label: 'Ends at', title: 'Level at which the selection ends. Pixels brighter than this are left out.', full: false },
 ];
 
+// What the mask may do with the mask above it (see ../stretch/mask.js): value, label, hint.
+const COMBINE = [
+  ['new', 'New', 'Start a new mask. The mask above, if there is one, ends here.'],
+  ['add', 'Add', 'Add to the mask above: the layers below act where either mask selects'],
+  ['subtract', 'Subtract', 'Take this selection out of the mask above: the layers below act where '
+    + 'that mask selects and this one does not'],
+  ['intersect', 'Intersect', 'Intersect with the mask above: the layers below act only where both masks select'],
+];
+
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+/**
+ * What the mask in force after the layer covers, in words: `how` is the layer's way of
+ * combining, `above` whether there is a mask above for it to be combined with.
+ */
+function coverageNote(how, above, coverage) {
+  const share = `${formatPercent(coverage)} of the picture`;
+  if (how === 'subtract') {
+    return above
+      ? `The mask above, with this selection taken out of it, covers ${share}.`
+      : `There is no mask above to take this selection out of, so everything else is selected: ${share}.`;
+  }
+  if (how === 'add' && above) return `Added to the mask above, the mask covers ${share}.`;
+  if (how === 'intersect' && above) return `What this mask and the mask above both select covers ${share}.`;
+  const alone = how === 'add' ? ' There is no mask above to add to, so it stands alone.'
+    : how === 'intersect' ? ' There is no mask above to intersect with, so it stands alone.' : '';
+  return `The mask covers ${share}.${alone}`;
+}
 
 /**
  * `ctx` (see layer-panel.js) gives access to the layer: `layer`, params(), setParams(patch),
  * channels(), index(), the `pipeline`, the histogram `source`, isMasked(), layersBelow(),
  * showMask(on) and maskShown().
+ *
+ * As well as its `element` and refresh(), the editor has a `header` for the card's title
+ * line and refreshHeader() to bring that up to date, which is wanted even while the card
+ * is closed.
  */
 export function maskEditor(ctx) {
   const params = () => ctx.params();
   const update = (patch) => ctx.setParams(patch);
+  const combine = () => params().combine ?? 'new';
+
+  // --- What it does with the mask above -------------------------------------
+
+  const combineButtons = COMBINE.map(([value, label, title]) => {
+    const option = el('button', {
+      type: 'button',
+      textContent: label,
+      title,
+      onclick: () => {
+        if (combine() !== value) update({ combine: value });
+      },
+    });
+    option.value = value;
+    return option;
+  });
+  const header = el('div', {
+    class: 'channel-select', role: 'group', 'aria-label': 'What the mask does with the mask above',
+  }, ...combineButtons);
 
   // --- Levels ---------------------------------------------------------------
 
@@ -245,7 +296,8 @@ export function maskEditor(ctx) {
     class: 'check-field', title: 'Select what the settings above leave out, and leave out what they select',
   }, invert, el('span', { textContent: 'Invert' }));
   const show = button('Show mask', () => ctx.showMask(!ctx.maskShown()), {
-    title: 'Show the mask in place of the picture: white is where the layers below act. Escape goes back.',
+    title: 'Show the mask in place of the picture: white is where the layers below act, which takes in '
+      + 'the mask above if this one is combined with it. Escape goes back.',
   });
   const note = el('p', { class: 'editor-note' });
 
@@ -258,10 +310,15 @@ export function maskEditor(ctx) {
     invertField,
     el('div', { class: 'button-row' },
       show,
-      button('Reset', () => update(mask.defaults()), { title: 'Select everything again' })));
+      // What the mask does with the mask above is not part of the selection: it stays.
+      button('Reset', () => update({ ...mask.defaults(), combine: combine() }), { title: 'Select everything again' })));
 
   return {
     element,
+    header,
+    refreshHeader() {
+      for (const option of combineButtons) option.setAttribute('aria-pressed', option.value === combine());
+    },
     refresh() {
       const p = params();
       const colour = ctx.channels() === 3;
@@ -284,16 +341,28 @@ export function maskEditor(ctx) {
 
       // What the mask comes to, and what to do with it.
       const info = ctx.pipeline.maskInfo(ctx.index());
+      const how = combine();
+      const above = ctx.isMasked();
       const notes = [];
-      if (info?.op.all) {
-        notes.push(ctx.isMasked()
+      if (info?.op.all && above && how !== 'new') {
+        // Everything, combined with the mask above.
+        notes.push(how === 'add'
+          ? 'Everything is selected, so adding it to the mask above selects everything: the layers below act '
+            + 'on the whole picture.'
+          : how === 'intersect'
+            ? 'Everything is selected, so the mask above stands as it is. Drag the corners of the line below, '
+              + 'or choose a range of hues, to keep only a part of it.'
+            : 'Everything is selected and taken out of the mask above, so the layers below do nothing. Drag the '
+              + 'corners of the line below, or choose a range of hues, to take out only a part of it.');
+      } else if (info?.op.all && how !== 'subtract') {
+        notes.push(above
           ? 'Everything is selected, so the mask above ends here: the layers below act on the whole picture.'
           : 'Everything is selected. Drag the corners of the line below, or choose a range of hues, to '
             + 'pick out the part of the picture that the layers below should act on.');
       } else if (info) {
         notes.push(info.coverage > 0
-          ? `The mask covers ${formatPercent(info.coverage)} of the picture. The layers below act only `
-            + 'there, until the next Mask or Unmask layer.'
+          ? `${coverageNote(how, above, info.coverage)} The layers below act only there, until the next `
+            + 'Mask or Unmask layer.'
           : 'Nothing is selected, so the layers below do nothing.');
         if (info.built === false) {
           notes.push(info.crowded

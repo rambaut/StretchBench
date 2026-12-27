@@ -35,7 +35,7 @@ import {
   locate, nodeValues,
 } from './domain.js';
 import { isBlurredMask, layerOp } from './apply.js';
-import { HUE_BINS, hueBin, selectInto } from './mask.js';
+import { HUE_BINS, MASK_COMBINE, combineInto, hueBin, selectInto, wholeEffect } from './mask.js';
 
 /**
  * Pixels sampled to follow the distribution through luminance and mix layers. Each such
@@ -427,9 +427,10 @@ export class Pipeline {
 
   /**
    * A mask layer leaves the data as it is and sets the weights that the layers after it
-   * are applied with (none, if it selects everything). The sampled pixels are brought up
-   * to date, and clamped to [0, 1] as a mask sees them (see mask.js), to find their
-   * selection and to count what the layer's card shows: the
+   * are applied with: its own, or what its own and those of the mask above come to if the
+   * layer is combined with it (see mask.js), and none if that is everything. The sampled
+   * pixels are brought up to date, and clamped to [0, 1] as a mask sees them (see
+   * mask.js), to find their selection and to count what the layer's card shows: the
    * luminance that the level range is compared with, and the hues present. A blurred mask
    * is then built by `masks`, which gives back the samples' weights in it; without that,
    * the selection stands in unblurred. Only MAX_MASK_TEXTURES blurred masks are built at
@@ -487,7 +488,17 @@ export class Pipeline {
       mask: { op, hues: colour ? scratch.hues : null, coverage: 1, built: null, crowded: false },
       after: { ...before, mask: null },
     };
-    if (op.all) return stage;
+    const whole = wholeEffect(op);
+    if (whole === 'none') return stage;
+    if (whole === 'same') {
+      // Everything, intersected with the mask above, is the mask above.
+      const held = before.mask;
+      let sum = held ? 0 : n;
+      if (held) for (let i = 0; i < n; i++) sum += held[i];
+      stage.mask.coverage = sum / n;
+      stage.after.mask = held;
+      return stage;
+    }
 
     let weights = selectInto(op, scratch.samples, n, scratch.selected);
     if (isBlurredMask(op)) {
@@ -499,6 +510,10 @@ export class Pipeline {
       }) ?? null;
       stage.mask.built = !!built;
       if (built) weights = built;
+    }
+    // Those are the layer's own weights. Joined to a mask above, they make another.
+    if (op.combine !== 'new' && (before.mask || op.combine === 'subtract')) {
+      weights = combineInto(op.combine, before.mask, weights, n, scratch.combined ??= new Float32Array(n));
     }
     let sum = 0;
     for (let i = 0; i < n; i++) sum += weights[i];
@@ -762,9 +777,10 @@ export class Pipeline {
   /**
    * What mask layer k found, or null if it is not an applied mask layer: { op, hues,
    * coverage, built, crowded }. `hues` counts the hues entering it (HUE_BINS bins, colour
-   * images only), `coverage` is the mean weight of its mask, and `built` is false if the
-   * mask should be blurred but could not be: because there are MAX_MASK_TEXTURES blurred
-   * masks above it (`crowded`), or else because the viewer cannot make one.
+   * images only), `coverage` is the mean weight of the mask in force after it (its own,
+   * or the two combined), and `built` is false if the mask should be blurred but could
+   * not be: because there are MAX_MASK_TEXTURES blurred masks above it (`crowded`), or
+   * else because the viewer cannot make one.
    */
   maskInfo(k) {
     return this.stages[k]?.kind === 'mask' ? this.stages[k].mask : null;
@@ -835,7 +851,10 @@ export class Pipeline {
             weights: op.weights,
             hue: op.hue,
             invert: op.invert,
-            all: op.all,
+            // How it is combined with the mask above (its place in MASK_COMBINE), and what
+            // it comes to if that is known without looking at a pixel (see wholeEffect).
+            combine: Math.max(0, MASK_COMBINE.indexOf(op.combine)),
+            whole: wholeEffect(op),
             // A mask that could not be built is shown as its selection alone.
             sigma: isBlurredMask(op) && built !== false ? op.sigma : 0,
           },
@@ -844,7 +863,7 @@ export class Pipeline {
     }
     endRun();
     // Keep what the viewer can hold: so many stages, and so many of each costly kind. A
-    // mask that selects everything costs nothing.
+    // mask whose effect is known without looking at a pixel costs nothing.
     let keep = Math.min(list.length, this.maxStages);
     let mixes = 0;
     let masks = 0;
@@ -852,7 +871,7 @@ export class Pipeline {
     for (let position = 0; position < keep; position++) {
       const { kind, mask } = list[position];
       if (kind === STAGE_MIX && ++mixes > MAX_MIX_STAGES) keep = position;
-      if (kind === STAGE_MASK && !mask.all
+      if (kind === STAGE_MASK && !mask.whole
         && (++masks > MAX_MASK_STAGES || (mask.sigma > 0 && ++textures > MAX_MASK_TEXTURES))) {
         keep = position;
       }

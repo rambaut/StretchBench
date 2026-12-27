@@ -14,13 +14,15 @@
 //              as three components (matrixIn · rgb + offsetIn), each component goes through
 //              its own curve, and the results are turned back into a pixel
 //              (matrixOut · values + offsetOut). Matrices are 3 × 3 in row order;
-//   mask       { select, sigma, all, … }: nothing happens to the pixel, but the layers that
-//              follow are applied through a mask (see mask.js) until the next mask
-//              operation: each leaves a pixel of weight 0 alone and otherwise gives
-//              old + weight × (new − old). The weight is `select` of the pixel as it is
-//              now, blurred across the picture if `sigma` is not 0; `all` says that every
-//              pixel is selected in full, which is no mask at all. An Unmask layer is
-//              such a mask, and nothing else.
+//   mask       { select, sigma, combine, all, … }: nothing happens to the pixel, but the
+//              layers that follow are applied through a mask (see mask.js) until the next
+//              mask operation: each leaves a pixel of weight 0 alone and otherwise gives
+//              old + weight × (new − old). The operation's own weight is `select` of the
+//              pixel as it is now, blurred across the picture if `sigma` is not 0; `all`
+//              says that every pixel is selected in full, which is no mask at all. An
+//              Unmask layer is such a mask, and nothing else. `combine` says what becomes
+//              of the mask already in force: 'new' replaces it, and 'add', 'subtract'
+//              and 'intersect' make one mask of the two.
 //
 // Clipping. The picture is clamped to [0, 1] on the way in. After that each layer clips in
 // the way it was asked to (`soft` on its operation):
@@ -41,7 +43,7 @@
 import { LIMIT } from './domain.js';
 import { layerTypes } from './types/index.js';
 import { LUMINANCE_WEIGHTS, weightsOf } from './weights.js';
-import { blurMask, maskRows, selectInto } from './mask.js';
+import { blurMask, combineInto, maskRows, selectInto, wholeEffect } from './mask.js';
 
 export { LUMINANCE_WEIGHTS, weightsOf };
 
@@ -98,8 +100,9 @@ const limit = (v) => (v > -LIMIT ? (v < LIMIT ? v : LIMIT) : v <= -LIMIT ? -LIMI
  * pixels are not clamped to [0, 1] at the end (see clipPlanes).
  *
  * `blurred` holds, for each blurred mask among the operations in turn, the weights it
- * gives these pixels (an array of n). A mask whose weights are not given is taken without
- * its blur.
+ * gives these pixels (an array of n, which is left as it is): its own, before it is
+ * combined with any mask above. A mask whose weights are not given is taken without its
+ * blur.
  */
 export function applyOps(ops, planes, n, blurred = []) {
   for (const plane of planes) {
@@ -110,13 +113,26 @@ export function applyOps(ops, planes, n, blurred = []) {
   }
   let mask = null; // the weight of each pixel, or null while there is no mask
   let selected = null; // scratch for a mask that is worked out here
+  let own = null; // scratch for one that is then combined with the mask above,
+  let combined = null; // and for what the two come to
   let held = null; // the pixels as they were before the operation in hand
   let nextBlurred = 0;
   for (const op of ops) {
     if (op.kind === 'mask') {
       const given = isBlurredMask(op) ? blurred[nextBlurred++] : null;
-      if (op.all) mask = null;
-      else mask = given ?? selectInto(op, planes, n, selected ??= new Float64Array(n));
+      const whole = wholeEffect(op);
+      if (whole === 'none') {
+        mask = null;
+      } else if (whole === 'same') {
+        // Everything, intersected with the mask above, is the mask above.
+      } else if (op.combine === 'new' || (!mask && op.combine !== 'subtract')) {
+        // The mask stands alone: it replaces the one above, or there is none to join.
+        mask = given ?? selectInto(op, planes, n, selected ??= new Float64Array(n));
+      } else {
+        // The mask above may be in `selected`, and what is given is not ours to change.
+        const weights = given ?? selectInto(op, planes, n, own ??= new Float64Array(n));
+        mask = combineInto(op.combine, mask, weights, n, combined ??= new Float64Array(n));
+      }
       continue;
     }
     if (mask) {

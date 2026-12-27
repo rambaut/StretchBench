@@ -2,11 +2,13 @@
 //
 // The layer changes nothing itself. It looks at the picture as it arrives and gives every
 // pixel a weight (see ../mask.js): by its level, by its hue if asked, and softened by a
-// blur. The layers below it are applied through that mask, until the next Mask layer,
-// which replaces it, or an Unmask layer (unmask.js), which ends it. A mask that selects
-// everything is no mask at all, so a Mask layer left as it comes ends the one above too.
+// blur. The layers below it are applied through that mask, until an Unmask layer
+// (unmask.js), which ends it, or the next Mask layer, which replaces it or, if asked to,
+// is combined with it: added to it, taken out of it, or intersected with it. A mask that
+// selects everything is no mask at all, so a Mask layer left as it comes ends the one
+// above too.
 
-import { BLUR_MAX, selection } from '../mask.js';
+import { BLUR_MAX, MASK_COMBINE, selection } from '../mask.js';
 import { weightsOf } from '../weights.js';
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -30,7 +32,8 @@ export const mask = {
    * (at b), holds, and falls from 1 (at c) to 0 (at d); hueOn: limit it to a range of hues,
    * `hueWidth` degrees wide about `hue` and fading over `hueSoft` degrees either side, with
    * colours less saturated than `saturation` counting for proportionately less; invert:
-   * select everything else instead; blur: sigma of the Gaussian blur, in image pixels.
+   * select everything else instead; blur: sigma of the Gaussian blur, in image pixels;
+   * combine: what the mask does with the mask above (one of MASK_COMBINE; see ../mask.js).
    */
   defaults: () => ({
     range: [0, 0, 1, 1],
@@ -41,6 +44,7 @@ export const mask = {
     saturation: 0.1,
     invert: false,
     blur: 0,
+    combine: 'new',
   }),
 
   normalise(params) {
@@ -57,6 +61,7 @@ export const mask = {
       saturation: number(params?.saturation, [0, 1], 0.1),
       invert: params?.invert === true,
       blur: number(params?.blur, [0, BLUR_MAX], 0),
+      combine: MASK_COMBINE.includes(params?.combine) ? params.combine : 'new',
     };
   },
 
@@ -65,8 +70,9 @@ export const mask = {
 
   /**
    * The operation for apply.js: { kind: 'mask', id, channels, weights, range, hue, invert,
-   * sigma, all, select }. `hue` is null unless the mask is limited to hues; `all` says that
-   * every pixel is selected in full; `select` is the selection as a function of a pixel.
+   * sigma, combine, all, select }. `hue` is null unless the mask is limited to hues; `all`
+   * says that the layer's own mask selects every pixel in full; `select` is the selection
+   * as a function of a pixel.
    */
   op(layer, channels) {
     const params = layer.params[0];
@@ -83,6 +89,7 @@ export const mask = {
       hue,
       invert: params.invert,
       sigma: params.blur,
+      combine: MASK_COMBINE.includes(params.combine) ? params.combine : 'new',
       all: !hue && !params.invert && b <= 0 && c >= 1,
     };
     op.select = selection(op);

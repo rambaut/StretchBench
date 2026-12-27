@@ -2,7 +2,7 @@
 //
 // A mask gives every pixel a weight from 0 to 1. A layer applied through it leaves a pixel
 // of weight 0 as it was, changes a pixel of weight 1 as usual, and in between mixes the
-// two: old + weight × (new − old). The weight is found in two steps.
+// two: old + weight × (new − old). The weight is found in three steps.
 //
 //   Selection  From the pixel itself, as it arrives at the mask layer and as it would be
 //              shown: clamped to [0, 1], whatever a softly clipped layer has let through
@@ -22,6 +22,17 @@
 //              cubic B-spline. The small Gaussian's width is chosen so that the whole has
 //              the variance asked for. The result of this step is a "blurred mask":
 //              { data, width, height, cell }, with `cell` image pixels to each of its own.
+//
+//   Combining  With the mask already in force, the one set by a Mask layer above, in the
+//              way the layer asks (`combine`). 'new' takes no notice of it: this mask
+//              replaces it. 'add' takes the larger of the two weights, which selects
+//              what either mask does; 'intersect' the smaller, what both do; and
+//              'subtract' the smaller of the weight above and what this mask leaves
+//              (1 − its weight): what the mask above selects and this one does not.
+//              With no mask above there is nothing to combine with: 'add' and
+//              'intersect' give this mask alone, and 'subtract' everything but it.
+//              The first two steps make the layer's own mask, which is what is kept
+//              wherever a mask is built; this one is done wherever a mask is used.
 //
 // Everything here exists twice: in JavaScript, for exporting and for checking, and in GLSL
 // for the display (the snippets at the end, and the passes in viewer.js). The two follow
@@ -96,6 +107,53 @@ export function selectInto(op, planes, n, out) {
     for (let i = 0; i < n; i++) out[i] = select(r[i], g[i], b[i]);
   }
   return out;
+}
+
+/** The ways a mask may be combined with the mask above. A shader knows each by its place here. */
+export const MASK_COMBINE = ['new', 'add', 'subtract', 'intersect'];
+
+/**
+ * Combine, for `n` pixels, the weights `own` of a mask with the weights `above` of the mask
+ * in force before it (null if there is none) in the way `how`, into `out`. `out` may be
+ * `above`, but not `own`.
+ */
+export function combineInto(how, above, own, n, out) {
+  if (how === 'subtract') {
+    if (!above) {
+      for (let i = 0; i < n; i++) out[i] = 1 - own[i];
+    } else {
+      for (let i = 0; i < n; i++) {
+        const rest = 1 - own[i];
+        const held = above[i];
+        out[i] = rest < held ? rest : held;
+      }
+    }
+  } else if (!above || (how !== 'add' && how !== 'intersect')) {
+    for (let i = 0; i < n; i++) out[i] = own[i];
+  } else if (how === 'add') {
+    for (let i = 0; i < n; i++) {
+      const held = above[i];
+      out[i] = own[i] > held ? own[i] : held;
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const held = above[i];
+      out[i] = own[i] < held ? own[i] : held;
+    }
+  }
+  return out;
+}
+
+/**
+ * What a mask operation that selects everything comes to, which no pixel need be looked at
+ * to know: 'none' if there is no mask from it on (it replaces the mask above, or is added
+ * to it), or 'same' if the mask above stands as it was (it is intersected with it). It is
+ * null for an operation that has to be worked out: one that does not select everything,
+ * or that takes everything out of the mask above.
+ */
+export function wholeEffect(op) {
+  if (!op.all || op.combine === 'subtract') return null;
+  return op.combine === 'intersect' ? 'same' : 'none';
 }
 
 /** What the hue histogram counts for a pixel: its bin, or -1 for a grey, and its weight. */
@@ -325,7 +383,7 @@ export function maskRows(mask, imageWidth, first, rows) {
  *   uniform vec4 uMaskRange[]     a, b, c, d
  *   uniform vec3 uMaskWeights[]   luminance weights (1, 0, 0 for a mono image)
  *   uniform vec4 uMaskHue[]       centre, half, soft, saturation
- *   uniform ivec3 uMaskOptions[]  x: limited to hues; y: inverted
+ *   uniform ivec4 uMaskOptions[]  x: limited to hues; y: inverted
  */
 export const GLSL_SELECT = `
 float maskSelect(vec3 rgb, int index) {
@@ -350,6 +408,21 @@ float maskSelect(vec3 rgb, int index) {
     }
   }
   return uMaskOptions[index].y != 0 ? 1.0 - m : m;
+}
+`;
+
+/**
+ * GLSL twin of `combineInto` for one pixel: the weight in force after a mask that gives the
+ * pixel `w`, combined in the way `how` (its place in MASK_COMBINE) with the weight `m` of
+ * the mask above, if `masked` says that there is one.
+ */
+export const GLSL_COMBINE = `
+float maskCombine(int how, bool masked, float m, float w) {
+  if (how == ${MASK_COMBINE.indexOf('subtract')}) return masked ? min(m, 1.0 - w) : 1.0 - w;
+  if (!masked) return w;
+  if (how == ${MASK_COMBINE.indexOf('add')}) return max(m, w);
+  if (how == ${MASK_COMBINE.indexOf('intersect')}) return min(m, w);
+  return w;
 }
 `;
 

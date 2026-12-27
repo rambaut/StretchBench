@@ -7,7 +7,7 @@
 // the mask's layer or one above it changes. The stretch then reads the mask's texture.
 
 import { GLSL_DOMAIN, TABLE_HEIGHT, TABLE_ROWS, TABLE_WIDTH, TABLE_WIDTH_BITS } from './stretch/domain.js';
-import { GLSL_SELECT, GLSL_SPLINE, MAX_RADIUS, blurPlan } from './stretch/mask.js';
+import { GLSL_COMBINE, GLSL_SELECT, GLSL_SPLINE, MAX_RADIUS, blurPlan } from './stretch/mask.js';
 import {
   MAX_MASK_STAGES, MAX_MASK_TEXTURES, MAX_MIX_STAGES, MAX_STAGES, STAGE_CHANNELS, STAGE_MASK, STAGE_MIX,
 } from './stretch/pipeline.js';
@@ -53,8 +53,9 @@ uniform int uShowStage;        // a mask stage whose mask is shown in place of t
 uniform int uStageCount;
 uniform int uStageKind[${MAX_STAGES}];
 uniform int uStageSoft[${MAX_STAGES}];     // whether the stage clips softly (see stretch/apply.js)
-// Luminance weights; for a mix or a mask, x is its index below, or -1 for a mask that
-// selects everything, which is no mask at all and has no settings to find.
+// Luminance weights; for a mix or a mask, x is its index below. A mask that selects
+// everything has no settings to find and no index: x is -1 if there is no mask at all
+// from it on, and -2 if the mask above stands as it was.
 uniform vec3 uStageWeights[${MAX_STAGES}];
 uniform mat3 uMixIn[${MAX_MIX_STAGES}];
 uniform vec3 uMixInOffset[${MAX_MIX_STAGES}];
@@ -64,8 +65,9 @@ uniform vec4 uMaskRange[${MAX_MASK_STAGES}];
 uniform vec3 uMaskWeights[${MAX_MASK_STAGES}];
 uniform vec4 uMaskHue[${MAX_MASK_STAGES}];
 // x: limited to hues; y: inverted; z: where the mask is found: the number of its texture,
-// or -1 if it is the selection alone, worked out here.
-uniform ivec3 uMaskOptions[${MAX_MASK_STAGES}];
+// or -1 if it is the selection alone, worked out here; w: how it is combined with the
+// mask above (see MASK_COMBINE in stretch/mask.js).
+uniform ivec4 uMaskOptions[${MAX_MASK_STAGES}];
 uniform float uDither;         // dither amplitude in output units, or 0
 uniform float uViewportHeight; // device pixels
 uniform vec2 uImageSize;       // image pixels
@@ -76,6 +78,7 @@ uniform vec3 uBackground;
 out vec4 fragColor;
 ${GLSL_DOMAIN}
 ${GLSL_SELECT}
+${GLSL_COMBINE}
 float maskFetch(int slot, ivec2 p) {
   if (slot == 0) return texelFetch(uMask0, p, 0).r;
   if (slot == 1) return texelFetch(uMask1, p, 0).r;
@@ -118,16 +121,22 @@ vec3 stretch(vec3 rgb, vec2 at) {
     if (stage >= uStageCount) break;
     int kind = uStageKind[stage];
     if (kind == ${STAGE_MASK}) {
-      // From here on the layers are applied as far as this mask says.
+      // From here on the layers are applied as far as the mask in force says: this one,
+      // or what it and the one above come to.
       int index = int(uStageWeights[stage].x);
-      bool building = uMode == ${MODE_SELECT} && stage == uStageCount - 1;
-      masked = index >= 0;
-      m = 1.0;
-      if (masked) {
-        int source = uMaskOptions[index].z;
-        m = (source < 0 || building) ? maskSelect(rgb, index) : maskLookup(source, at);
+      if (index == -1) {
+        masked = false;
+        m = 1.0;
+      } else if (index >= 0) {
+        ivec4 options = uMaskOptions[index];
+        bool building = uMode == ${MODE_SELECT} && stage == uStageCount - 1;
+        float w = (options.z < 0 || building) ? maskSelect(rgb, index) : maskLookup(options.z, at);
+        // A mask is built, and kept, as it is by itself.
+        if (building) return vec3(w);
+        m = maskCombine(options.w, masked, m, w);
+        masked = true;
       }
-      if (building || stage == uShowStage) return vec3(m);
+      if (stage == uShowStage) return vec3(m);
       continue;
     }
     bool soft = uStageSoft[stage] != 0;
@@ -661,9 +670,9 @@ export class Viewer {
         mixes.push(stage.mix);
       } else if (stage.kind === STAGE_MASK) {
         const { mask } = stage;
-        if (mask.all) {
-          // No mask at all: it takes none of the places that masks have for their settings.
-          weights.push(-1, 0, 0);
+        if (mask.whole) {
+          // Its effect is known: it takes none of the places that masks have for their settings.
+          weights.push(mask.whole === 'none' ? -1 : -2, 0, 0);
           return;
         }
         let source = -1;
@@ -695,7 +704,8 @@ export class Viewer {
       gl.uniform3fv(u.uMaskWeights, masks.flatMap(({ mask }) => mask.weights));
       gl.uniform4fv(u.uMaskHue, masks.flatMap(({ mask: { hue } }) => (
         hue ? [hue.centre, hue.half, hue.soft, hue.saturation] : [0, 0, 0, 0])));
-      gl.uniform3iv(u.uMaskOptions, masks.flatMap(({ mask, source }) => [mask.hue ? 1 : 0, mask.invert ? 1 : 0, source]));
+      gl.uniform4iv(u.uMaskOptions, masks.flatMap(({ mask, source }) => (
+        [mask.hue ? 1 : 0, mask.invert ? 1 : 0, source, mask.combine])));
     }
     const sizes = [];
     const cells = [];

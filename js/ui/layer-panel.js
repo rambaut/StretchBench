@@ -366,6 +366,8 @@ export class LayerPanel {
         channelButtons.length
           ? el('div', { class: 'channel-select', role: 'group', 'aria-label': 'Channels' }, ...channelButtons)
           : null,
+        // Controls of the editor's own that belong where they show while the card is closed.
+        editor.header ?? null,
         more),
       body);
     /** Mark the card as that of a layer applied through a mask, or not. */
@@ -600,6 +602,8 @@ export class LayerPanel {
     layers.forEach((layer, index) => {
       const card = this.cards.get(layer.id);
       card?.setMasked(layer.enabled && !layerTypes[layer.type].setsMask && this.pipeline.isMasked(index));
+      // What an editor keeps in the title line is seen whether or not the card is open.
+      if (structural || index >= from) card?.editor.refreshHeader?.();
       if ((structural || index >= from) && !layer.collapsed) card?.editor.refresh();
     });
     if (this.ready) this.result.refresh();

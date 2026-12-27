@@ -35,6 +35,7 @@ export const unmask = {
       hue: null,
       invert: false,
       sigma: 0,
+      combine: 'new',
       all: true,
       bare: true,
       select: everything,
