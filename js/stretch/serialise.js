@@ -9,6 +9,8 @@
 // stack was made on. Version 3 added the Mask layer. Version 4 added `clip`, for layers
 // that clip softly, and let Levels and Curves reach outside [0, 1]. Version 5 added the
 // Unmask layer. Version 6 let a Mask layer be combined with the mask above.
+// A layer may also have `note`, the text shown above its card (see stack.js). It is no
+// part of the stretch, so a file with notes is no newer a version than one without.
 
 import { layerTypes } from './types/index.js';
 import { LUMINANCE_WEIGHTS } from './apply.js';
@@ -16,6 +18,8 @@ import { LUMINANCE_WEIGHTS } from './apply.js';
 const APP = 'StretchBench';
 const KIND = 'stretch-stack';
 const VERSION = 6;
+/** The most of a note that is read from a file. */
+const NOTE_LENGTH = 400;
 
 /** The stack as a plain object ready for JSON.stringify. */
 export function serialiseStack(stack, imageName = '') {
@@ -32,6 +36,7 @@ export function serialiseStack(stack, imageName = '') {
       clip: layer.clip === 'soft' ? 'soft' : 'hard',
       linked: layer.linked,
       params: structuredClone(layer.linked ? [layer.params[0]] : layer.params),
+      ...(layer.note ? { note: layer.note } : {}),
     })),
   };
 }
@@ -70,6 +75,7 @@ export function parseStack(data, channels) {
       // A layer that only sets the mask changes nothing, so has nothing to clip.
       clip: saved.clip === 'soft' && !type.setsMask ? 'soft' : 'hard',
       params,
+      ...(typeof saved.note === 'string' && saved.note.trim() ? { note: saved.note.trim().slice(0, NOTE_LENGTH) } : {}),
     };
   });
 }

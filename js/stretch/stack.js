@@ -12,6 +12,8 @@
 //   weights  which luminance a luminance layer uses: 'rec709' or 'equal'
 //   clip     'hard' clips what the layer gives to [0, 1]; 'soft' keeps what is outside for
 //            the layers after it, and only the finished picture is clipped (see apply.js)
+// A layer may also have `note`: a line or two about what it is for, which is shown above
+// its card and changes nothing. The stack generator gives one to each layer it makes.
 // A layer of a type that measures the image also carries `measured` (see measure.js),
 // which follows from the rest and is not part of a snapshot. A Mask layer (types/mask.js)
 // changes nothing itself but decides where the layers after it act, until the next one or
@@ -106,8 +108,18 @@ export class Stack {
   duplicate(id) {
     const index = this.indexOf(id);
     if (index < 0) return;
-    this.layers.splice(index + 1, 0, { ...structuredClone(this.layers[index]), id: nextId++ });
+    // (A note says what the layer is for where it is: the copy is another layer.)
+    const { note, ...copy } = structuredClone(this.layers[index]);
+    this.layers.splice(index + 1, 0, { ...copy, id: nextId++ });
     this.emit(index + 1, true);
+  }
+
+  /** Take away the note above a layer's card. */
+  removeNote(id) {
+    const index = this.indexOf(id);
+    if (index < 0 || this.layers[index].note === undefined) return;
+    delete this.layers[index].note;
+    this.emit(this.layers.length, true);
   }
 
   setEnabled(id, enabled) {
@@ -226,7 +238,9 @@ export class Stack {
     this.layers = snapshot.map((saved) => {
       const layer = current.get(saved.id) ?? {};
       const collapsed = layer.collapsed ?? saved.collapsed;
-      delete layer.measured;
+      // Emptied first: what the snapshot does not have (a note, what was measured) goes,
+      // and the rest is in the snapshot's order, as History compares layers written out.
+      for (const key of Object.keys(layer)) delete layer[key];
       return Object.assign(layer, structuredClone(saved), { collapsed });
     });
     this.emit(0, true);

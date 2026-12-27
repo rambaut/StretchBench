@@ -342,6 +342,7 @@ export class LayerPanel {
           { label: 'Move down', action: () => stack.move(layer.id, 1), disabled: index === stack.layers.length - 1 },
           { label: 'Duplicate', action: () => stack.duplicate(layer.id) },
         ];
+        if (layer.note) items.push({ label: 'Remove note', action: () => stack.removeNote(layer.id) });
         if (isLuminance(layer, stack.channels) || (type.readsLuminance && stack.channels === 3)) {
           items.push(
             { separator: true },
@@ -382,16 +383,20 @@ export class LayerPanel {
       title: 'This layer clips softly: what it puts below 0 or above 1 is kept for the layers below, '
         + 'and clipped only in the finished picture',
     });
+    // What the layer is for, if it came with a note (see stack.js): above its card.
+    const note = el('p', { class: 'layer-note', hidden: true });
     card.element = el('article', { class: `layer type-${layer.type}` },
-      el('header', { class: 'layer-header' },
-        grip, enabled, title, maskedTag, softTag,
-        channelButtons.length
-          ? el('div', { class: 'channel-select', role: 'group', 'aria-label': 'Channels' }, ...channelButtons)
-          : null,
-        // Controls of the editor's own that belong where they show while the card is closed.
-        editor.header ?? null,
-        more),
-      body);
+      note,
+      el('div', { class: 'layer-card' },
+        el('header', { class: 'layer-header' },
+          grip, enabled, title, maskedTag, softTag,
+          channelButtons.length
+            ? el('div', { class: 'channel-select', role: 'group', 'aria-label': 'Channels' }, ...channelButtons)
+            : null,
+          // Controls of the editor's own that belong where they show while the card is closed.
+          editor.header ?? null,
+          more),
+        body));
     /** Mark the card as that of a layer applied through a mask, or not. */
     card.setMasked = (masked) => {
       card.element.classList.toggle('masked', masked);
@@ -404,6 +409,8 @@ export class LayerPanel {
       card.element.classList.toggle('collapsed', layer.collapsed);
       title.setAttribute('aria-expanded', !layer.collapsed);
       softTag.hidden = !isSoft(layer);
+      note.textContent = layer.note ?? '';
+      note.hidden = !layer.note;
       const active = layer.mode !== 'rgb' ? layer.mode : layer.linked ? 'all' : String(layer.channel);
       for (const option of channelButtons) option.setAttribute('aria-pressed', option.value === active);
     };
@@ -500,9 +507,10 @@ export class LayerPanel {
     const transferTitle = el('h3');
     // The section it is put in gives it its name.
     const element = el('article', { class: 'layer result' },
-      el('div', { class: 'layer-body' },
-        el('h3', { textContent: 'Output histogram' }), output.element, clipping,
-        transferTitle, transfer.element));
+      el('div', { class: 'layer-card' },
+        el('div', { class: 'layer-body' },
+          el('h3', { textContent: 'Output histogram' }), output.element, clipping,
+          transferTitle, transfer.element)));
 
     return {
       element,

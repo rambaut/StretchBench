@@ -21,7 +21,8 @@
 //   Levels ×2 colour
 //   Mask …    lifts and corrections for the target and the filters, each through a mask
 //   Unmask
-// Every one is an ordinary layer that can be changed afterwards.
+// Every one is an ordinary layer that can be changed afterwards. Each carries a note that
+// says what it is there for, which the panel shows above its card.
 //
 // Nothing is to come out as a flat patch of white that is not one in the data. A stretch
 // that shows what is faint takes all that is many times brighter (stars, the core of a
@@ -60,6 +61,7 @@ export const BACKGROUND_RANGE = [0.04, 0.2];
 /**
  * What differs between targets. Where there are three numbers they are for a gentle, a
  * medium and a strong stretch.
+ *   noun        what the object is called in the notes on the layers
  *   background  the background brightness to start from
  *   colour      the colour boost to start from, for a picture taken through broadband filters
  *   bright      where the stretch puts the bright end of the object
@@ -75,6 +77,7 @@ export const BACKGROUND_RANGE = [0.04, 0.2];
 export const TARGETS = {
   galaxy: {
     label: 'Galaxy',
+    noun: 'galaxy',
     background: 0.08,
     colour: 0.4,
     bright: [0.7, 0.78, 0.84],
@@ -86,6 +89,7 @@ export const TARGETS = {
   },
   reflection: {
     label: 'Reflection nebula',
+    noun: 'nebula',
     background: 0.11,
     colour: 0.5,
     bright: [0.68, 0.76, 0.84],
@@ -97,6 +101,7 @@ export const TARGETS = {
   },
   emission: {
     label: 'Emission nebula',
+    noun: 'nebula',
     background: 0.1,
     colour: 0.35,
     bright: [0.72, 0.8, 0.88],
@@ -223,8 +228,11 @@ export function defaultOptions(analysis, target = 'emission', filters = 'broadba
   };
 }
 
-/** A layer as Stack.load() takes it. `params` is one object, or one for each channel. */
-function makeLayer(channels, type, params, { mode = 'rgb', weights = 'rec709', clip = 'hard' } = {}) {
+/**
+ * A layer as Stack.load() takes it. `params` is one object, or one for each channel;
+ * `note` says what the layer is for.
+ */
+function makeLayer(channels, type, params, { mode = 'rgb', weights = 'rec709', clip = 'hard', note } = {}) {
   const kind = layerTypes[type];
   const each = Array.isArray(params) && channels > 1;
   const one = Array.isArray(params) ? params[0] : params;
@@ -238,6 +246,7 @@ function makeLayer(channels, type, params, { mode = 'rgb', weights = 'rec709', c
     weights,
     clip,
     params: Array.from({ length: channels }, (_, c) => kind.normalise(each ? params[c] : one)),
+    ...(note ? { note } : {}),
   };
 }
 
@@ -397,7 +406,7 @@ function along(xs, ys, x) {
  * `options` is { target, filters, strength, background, stars, colour }: a key of TARGETS,
  * a key of FILTERS, one of STRENGTHS, the background brightness wanted, one of STARS, and
  * the colour boost from 0 to 1. Anything left out is as defaultOptions gives it. Returns
- * the layers, as Stack.load() takes them.
+ * the layers, as Stack.load() takes them, each with a note that says what it is for.
  */
 export function generateStack(analysis, options = {}) {
   const { channels } = analysis;
@@ -413,7 +422,11 @@ export function generateStack(analysis, options = {}) {
   const stars = given.stars === 'present' || (given.stars !== 'removed' && analysis.stars.present);
 
   const layer = (type, params, how) => makeLayer(channels, type, params, how);
-  if (analysis.empty) return [layer('levels', layerTypes.levels.defaults())];
+  if (analysis.empty) {
+    return [layer('levels', layerTypes.levels.defaults(),
+      { note: 'There is nothing in this image to measure, so this layer changes nothing.' })];
+  }
+  const { noun } = recipe;
 
   const ceiling = recipe.bright[strength] - (stars ? STAR_HEADROOM : 0);
   let lower = 0;
@@ -454,9 +467,9 @@ export function generateStack(analysis, options = {}) {
       probe.run(group, channels);
     };
     let masked = false;
-    const mask = (params) => {
+    const mask = (params, note) => {
       masked = true;
-      return layer('mask', { ...layerTypes.mask.defaults(), ...params }, { weights });
+      return layer('mask', { ...layerTypes.mask.defaults(), ...params }, { weights, note });
     };
 
     // 1. Black point and white point. Each channel's background is left a few sigmas of
@@ -515,7 +528,12 @@ export function generateStack(analysis, options = {}) {
     const span = Math.max(WHITE * topLevel, highest / HEADROOM, shared / (GROUND * raised));
     const soft = highest > span * (1 + 1e-6) ? { clip: 'soft' } : {};
     add(layer('levels', each.map((c) => (
-      { black: significant(blacks[c], 6), mid: 0.5, white: significant(blacks[c] + span, 6) })), soft));
+      { black: significant(blacks[c], 6), mid: 0.5, white: significant(blacks[c] + span, 6) })), {
+      ...soft,
+      note: `Black and white points: ${colour ? `each ${narrow ? 'line' : 'channel'}’s background` : 'the background'} `
+        + `goes just above black${colour && !narrow ? ', which makes it neutral' : ''}.${soft.clip
+          ? ' Clips softly, keeping what is above white for the layers below.' : ''}`,
+    }));
 
     // 2. The stretch. The background goes to a brightness above the one asked for, by
     // more the harder the stretch; the curve's shape is chosen for where that leaves the
@@ -525,12 +543,13 @@ export function generateStack(analysis, options = {}) {
     const aimed = Math.max(raised + 0.1, Math.min(ceiling, under - LEAD) - aim);
     const ground = each.map((c) => Math.max(probe.median(sets.background, c), 1e-9));
     let flattest; // the curve is as flat at the top as it can be made: aiming lower changes nothing
+    let stretch;
     if (!narrow) {
       // One curve for every channel: their backgrounds are at the same level.
       const fitted = fitGhs(ground.reduce((sum, v) => sum + v, 0) / channels, raised,
         [[probe.median(brightOf(sets.all), 'value'), aimed]]);
       flattest = fitted.intensity >= INTENSITY[1];
-      add(layer('ghs', fitted, soft));
+      add(stretch = layer('ghs', fitted, soft));
     } else {
       // Each line has a stretch of its own. The strongest (the one that reaches furthest
       // above its background) is fitted as above. The same shape of curve would leave the
@@ -540,12 +559,14 @@ export function generateStack(analysis, options = {}) {
       const strongest = each.reduce((best, c) => (high[c] / ground[c] > high[best] / ground[best] ? c : best), 0);
       const first = fitGhs(ground[strongest], raised, [[high[strongest], aimed]]);
       flattest = first.intensity >= INTENSITY[1];
-      add(layer('ghs', each.map((c) => {
+      add(stretch = layer('ghs', each.map((c) => {
         if (c === strongest) return first;
         const asShot = ghsThrough(first.intensity, ground[c], raised).fn(high[c]);
         return fitGhs(ground[c], raised, [[high[c], asShot + boost * (aimed - asShot)]]);
       }), soft));
     }
+    stretch.note = `The stretch${narrow ? ', with a curve for each line' : ''}: brings up what is faint`
+      + `${narrow && boost > 0 ? ', and the fainter lines towards the strongest' : ''}.`;
 
     // 3. Contrast, one curve for every channel. The background comes down to the
     // brightness asked for: below it the curve is flatter than above, which is the toe
@@ -608,11 +629,16 @@ export function generateStack(analysis, options = {}) {
       const start = pressed ? top : px + ((crest - py) * (1 - px)) / (1 - py);
       const first = pressed ? 0 : along(left, doubled, start);
 
+      let note = `Contrast: takes the background down to the brightness asked for${
+        moved !== null ? ` and sets how bright the ${noun} is` : ''}.`;
       let curve;
       if (!cored && first >= total - 1e-6) {
         // Nothing comes out above the crest: the curve is left to itself.
         curve = curvePoints([...points, [1, 1]]);
       } else {
+        const kept = [cored ? 'the core' : '', stars ? 'the stars' : ''].filter(Boolean);
+        note += ` Its top climbs slowly, so that ${kept.join(' and ') || 'the brightest parts'} ${
+          kept.length === 1 && cored ? 'is' : 'are'} graded up to white and not burnt out.`;
         points.push([start, crest]);
         /** Points at even steps between two levels: `a` and `b` doublings above the top. */
         const rungs = (a, b, fromY, toY) => {
@@ -646,7 +672,11 @@ export function generateStack(analysis, options = {}) {
           curve.push([fixed(Math.max(x1 + GAP / 2, x1 + (1 - y1) / climb), 4), 1]);
         }
       }
-      if (soft.clip || curve.some(([x, y]) => Math.abs(x - y) >= 0.005)) add(layer('curves', { points: curve }));
+      if (soft.clip || curve.some(([x, y]) => Math.abs(x - y) >= 0.005)) {
+        add(layer('curves', { points: curve }, { note }));
+        stretch.note += ' The background is left brighter than asked for: the Curves layer below takes it down again.';
+      }
+      if (soft.clip) stretch.note += ' Clips softly too.';
     }
     // The pixels as the curve leaves them, to see afterwards what the rest does to them.
     const curved = { layers: layers.length, planes: probe.planes.map((plane) => Float64Array.from(plane)) };
@@ -674,12 +704,18 @@ export function generateStack(analysis, options = {}) {
     if (boost > 0) {
       const mid = fixed(0.5 + (narrow ? 0.2 : 0.25) * boost, 4);
       const pair = [
-        layer('levels', { black: 0, mid, white: 1 }),
-        layer('levels', { black: 0, mid: 1 - mid, white: 1 }, tone),
+        layer('levels', { black: 0, mid, white: 1 }, {
+          note: 'Colour, first half: darkens each channel by itself, which spreads the channels of a coloured pixel apart.',
+        }),
+        layer('levels', { black: 0, mid: 1 - mid, white: 1 }, {
+          ...tone,
+          note: 'Colour, second half: brightens the luminance by as much, so greys end where they began and colours are stronger.',
+        }),
       ];
       if (stars) {
         const [from, to] = highlights(levelsNow().bright);
-        add(mask({ range: [0, 0, fixed(from, 4), fixed(to, 4)] }), ...pair);
+        add(mask({ range: [0, 0, fixed(from, 4), fixed(to, 4)] },
+          'Selects everything but the stars, to keep the two colour layers below off them.'), ...pair);
       } else {
         add(...pair);
       }
@@ -692,15 +728,21 @@ export function generateStack(analysis, options = {}) {
       if (filters.hue === 'teal') {
         // OIII, in green and blue alike, is the fainter line: bring it out beside the red.
         const gain = 0.1 + 0.3 * boost;
-        add(mask({ range, hueOn: true, hue: 180, hueWidth: 80, hueSoft: 40, saturation: 0.15 }),
-          layer('curves', { points: curvePoints([[0, 0], [0.3, 0.3 * (1 + gain)], [1, 1]]) }, tone));
+        add(mask({ range, hueOn: true, hue: 180, hueWidth: 80, hueSoft: 40, saturation: 0.15 },
+          'Selects the teal of OIII, wherever it is above the noise of the background.'),
+        layer('curves', { points: curvePoints([[0, 0], [0.3, 0.3 * (1 + gain)], [1, 1]]) }, {
+          ...tone, note: 'Lifts what is selected, so that OIII, the fainter line, shows beside the red.',
+        }));
       } else {
         // Hα, in green, is the strongest line by far: where it is all there is the picture
         // is green, and taking green down there lets the other two lines show.
         const down = fixed(1 - (0.15 + 0.25 * boost), 4);
         const straight = { points: [[0, 0], [1, 1]] };
-        add(mask({ range, hueOn: true, hue: 120, hueWidth: 70, hueSoft: 35, saturation: 0.1 }),
-          layer('curves', [straight, { points: [[0, 0], [1, down]] }, straight]));
+        add(mask({ range, hueOn: true, hue: 120, hueWidth: 70, hueSoft: 35, saturation: 0.1 },
+          'Selects green: where Hα, the strongest line, is all there is.'),
+        layer('curves', [straight, { points: [[0, 0], [1, down]] }, straight], {
+          note: 'Takes green down where it is selected, which lets the other two lines show: gold in place of green.',
+        }));
       }
     }
 
@@ -714,22 +756,23 @@ export function generateStack(analysis, options = {}) {
         const full = Math.max(dim, pivot + GAP / 2);
         const upTo = Math.max(body, full + GAP / 2);
         const gone = Math.min(1, upTo + Math.max(0.05, 0.6 * (bright - body)));
-        const group = [mask({ range: [pivot, full, upTo, gone].map((v) => fixed(v, 4)), blur: analysis.blur })];
+        const group = [mask({ range: [pivot, full, upTo, gone].map((v) => fixed(v, 4)), blur: analysis.blur },
+          `Selects the dim parts of the ${noun}, between the background and its middle: blurred, to follow the ${noun} and not its noise.`)];
         if (stars) {
           const [from, to] = highlights(bright);
           group.push(mask({
             range: [fixed(from, 4), fixed(to, 4), 1, 1], blur: Math.min(BLUR_MAX, 3 * analysis.blur), combine: 'subtract',
-          }));
+          }, 'Takes the stars, and what is near them, out of that selection.'));
         }
         group.push(layer('curves', {
           points: curvePoints([[0, 0], [full, full + lift * (upTo - full)], [gone, gone], [1, 1]]),
-        }, tone));
+        }, { ...tone, note: `Raises the dim parts that are selected towards the middle of the ${noun}.` }));
         add(...group);
       }
     }
 
     // Whatever is added below the stack afterwards acts on the whole picture.
-    if (masked) add(layer('unmask', {}));
+    if (masked) add(layer('unmask', {}, { note: 'Ends the masks: layers added below act on the whole picture.' }));
     // How far over the bright end is, which the stretch can bring down unless it is as flat
     // as can be; and the top of the body, the core, and whatever has been taken to white
     // that is not the brightest of the data, which the curve can make room for.

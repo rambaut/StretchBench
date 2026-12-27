@@ -488,9 +488,24 @@ details.section[open] > summary {
 
 .layer {
   min-width: 0;
+}
+
+.layer-card {
   background: #242424;
   border: 1px solid var(--border);
   border-radius: 6px;
+}
+
+/* What a layer is for, where it came with a note: above its card. */
+.layer-note {
+  margin: 2px 2px 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.layer.disabled .layer-note {
+  opacity: 0.6;
 }
 
 .layer-header {
@@ -517,7 +532,8 @@ details.section[open] > summary {
   background-image: radial-gradient(circle, var(--text) 1px, transparent 1.4px);
 }
 
-.layers.sorting .layer-body {
+.layers.sorting .layer-body,
+.layers.sorting .layer-note {
   display: none;
 }
 
@@ -528,9 +544,12 @@ details.section[open] > summary {
 .layers.sorting .layer.dragging {
   position: relative;
   z-index: 1;
+  transition: none;
+}
+
+.layers.sorting .layer.dragging .layer-card {
   border-color: var(--text-faint);
   box-shadow: 0 6px 18px rgb(0 0 0 / 0.5);
-  transition: none;
 }
 
 .layers.sorting,
