@@ -20,18 +20,32 @@
 //              old + weight × (new − old). The weight is `select` of the pixel as it is
 //              now, blurred across the picture if `sigma` is not 0; `all` says that every
 //              pixel is selected in full, which is no mask at all.
-// Values are clamped to [0, 1] on the way in and after every layer, and so are the
-// components of a mix on their way into its curves.
+//
+// Clipping. The picture is clamped to [0, 1] on the way in. After that each layer clips in
+// the way it was asked to (`soft` on its operation):
+//   hard   what the layer gives is clamped to [0, 1], and so are the components of a mix
+//          on their way into its curves and out of them;
+//   soft   nothing is clamped but to [-LIMIT, LIMIT] (see domain.js), so that what goes
+//          below black or above white is still there for the layers that follow. The
+//          layer's curve runs on in a straight line past its ends (see types/), and a
+//          luminance layer scales the pixel whatever that does to its brightest channel.
+// No layer clamps what it is given, so a hard layer may bring back what a soft one let
+// through. Nothing here clamps the result: whoever wants the finished picture, which is
+// always within [0, 1], calls clipPlanes.
 //
 // A blurred mask is the one thing here that depends on a pixel's neighbours. Wherever
 // pixels are handled a few at a time, the weights that such masks give them have to be
 // supplied (`blurred` below); buildMasks works them out for a whole image.
 
+import { LIMIT } from './domain.js';
 import { layerTypes } from './types/index.js';
 import { LUMINANCE_WEIGHTS, weightsOf } from './weights.js';
 import { blurMask, maskRows, selectInto } from './mask.js';
 
 export { LUMINANCE_WEIGHTS, weightsOf };
+
+/** Whether the layer clips softly: what it gives outside [0, 1] is kept. */
+export const isSoft = (layer) => layer.clip === 'soft';
 
 /** Whether the layer acts on luminance. A mono image has no colour to preserve. */
 export const isLuminance = (layer, channels) => layer.mode === 'luminance' && channels === 3;
@@ -44,17 +58,18 @@ export const isLuminance = (layer, channels) => layer.mode === 'luminance' && ch
 export function layerOp(layer, channels) {
   const type = layerTypes[layer.type];
   if (type.op) return type.op(layer, channels);
+  const soft = isSoft(layer);
   if (isLuminance(layer, channels)) {
-    return { kind: 'luminance', fn: type.compile(layer.params[0]), weights: weightsOf(layer) };
+    return { kind: 'luminance', fn: type.compile(layer.params[0], soft), weights: weightsOf(layer), soft };
   }
   const fns = [];
   const keys = [];
   for (let c = 0; c < channels; c++) {
     keys.push(layer.linked ? '' : JSON.stringify(layer.params[c]));
     const twin = keys.indexOf(keys[c]);
-    fns.push(twin < c ? fns[twin] : type.compile(layer.params[layer.linked ? 0 : c]));
+    fns.push(twin < c ? fns[twin] : type.compile(layer.params[layer.linked ? 0 : c], soft));
   }
-  return { kind: 'channels', fns };
+  return { kind: 'channels', fns, soft };
 }
 
 /** The enabled layers as a list of operations. */
@@ -74,8 +89,12 @@ export const isBlurredMask = (op) => op.kind === 'mask' && !op.all && op.sigma >
 /** The blurred masks among the operations, in order. */
 export const blurredMasks = (ops) => ops.filter(isBlurredMask);
 
+/** Clamp to [-LIMIT, LIMIT]: all the clipping a soft layer does. Maps NaN to 0. */
+const limit = (v) => (v > -LIMIT ? (v < LIMIT ? v : LIMIT) : v <= -LIMIT ? -LIMIT : 0);
+
 /**
- * Apply the operations in place to `n` pixels held as one Float64Array per channel.
+ * Apply the operations in place to `n` pixels held as one Float64Array per channel. The
+ * pixels are not clamped to [0, 1] at the end (see clipPlanes).
  *
  * `blurred` holds, for each blurred mask among the operations in turn, the weights it
  * gives these pixels (an array of n). A mask whose weights are not given is taken without
@@ -103,14 +122,37 @@ export function applyOps(ops, planes, n, blurred = []) {
       held ??= planes.map(() => new Float64Array(n));
       planes.forEach((plane, c) => held[c].set(n === plane.length ? plane : plane.subarray(0, n)));
     }
+    const soft = op.soft === true;
     if (op.kind === 'channels') {
       for (let c = 0; c < planes.length; c++) {
         const plane = planes[c];
         const fn = op.fns[c];
-        for (let i = 0; i < n; i++) {
-          const y = fn(plane[i]);
-          plane[i] = y > 0 ? (y < 1 ? y : 1) : 0;
+        if (soft) {
+          for (let i = 0; i < n; i++) plane[i] = limit(fn(plane[i]));
+        } else {
+          for (let i = 0; i < n; i++) {
+            const y = fn(plane[i]);
+            plane[i] = y > 0 ? (y < 1 ? y : 1) : 0;
+          }
         }
+      }
+    } else if (op.kind === 'mix' && soft) {
+      const [r, g, b] = planes;
+      const [a0, a1, a2, a3, a4, a5, a6, a7, a8] = op.matrixIn;
+      const [o0, o1, o2] = op.offsetIn;
+      const [b0, b1, b2, b3, b4, b5, b6, b7, b8] = op.matrixOut;
+      const [q0, q1, q2] = op.offsetOut;
+      const [f0, f1, f2] = op.fns;
+      for (let i = 0; i < n; i++) {
+        const pr = r[i];
+        const pg = g[i];
+        const pb = b[i];
+        const c0 = limit(f0(limit(a0 * pr + a1 * pg + a2 * pb + o0)));
+        const c1 = limit(f1(limit(a3 * pr + a4 * pg + a5 * pb + o1)));
+        const c2 = limit(f2(limit(a6 * pr + a7 * pg + a8 * pb + o2)));
+        r[i] = limit(b0 * c0 + b1 * c1 + b2 * c2 + q0);
+        g[i] = limit(b3 * c0 + b4 * c1 + b5 * c2 + q1);
+        b[i] = limit(b6 * c0 + b7 * c1 + b8 * c2 + q2);
       }
     } else if (op.kind === 'mix') {
       const [r, g, b] = planes;
@@ -139,6 +181,23 @@ export function applyOps(ops, planes, n, blurred = []) {
         g[i] = y > 0 ? (y < 1 ? y : 1) : 0;
         b[i] = z > 0 ? (z < 1 ? z : 1) : 0;
       }
+    } else if (soft) {
+      const [r, g, b] = planes;
+      const [wr, wg, wb] = op.weights;
+      const fn = op.fn;
+      for (let i = 0; i < n; i++) {
+        const luminance = wr * r[i] + wg * g[i] + wb * b[i];
+        const target = limit(fn(luminance));
+        if (luminance > 0) {
+          const scale = target / luminance;
+          r[i] = limit(r[i] * scale);
+          g[i] = limit(g[i] * scale);
+          b[i] = limit(b[i] * scale);
+        } else {
+          // A pixel that is black, or darker, has no colour to keep.
+          r[i] = g[i] = b[i] = target;
+        }
+      }
     } else {
       const [r, g, b] = planes;
       const [wr, wg, wb] = op.weights;
@@ -147,23 +206,30 @@ export function applyOps(ops, planes, n, blurred = []) {
         const luminance = wr * r[i] + wg * g[i] + wb * b[i];
         let target = fn(luminance);
         target = target > 0 ? (target < 1 ? target : 1) : 0;
+        let x;
+        let y;
+        let z;
         if (luminance > 0) {
           const scale = target / luminance;
           const peak = Math.max(r[i], g[i], b[i]);
           if (peak * scale > 1) {
             // Dividing by the brightest channel leaves it at exactly 1.
-            r[i] /= peak;
-            g[i] /= peak;
-            b[i] /= peak;
+            x = r[i] / peak;
+            y = g[i] / peak;
+            z = b[i] / peak;
           } else {
-            r[i] *= scale;
-            g[i] *= scale;
-            b[i] *= scale;
+            x = r[i] * scale;
+            y = g[i] * scale;
+            z = b[i] * scale;
           }
         } else {
           // A black pixel has no colour to keep.
-          r[i] = g[i] = b[i] = target;
+          x = y = z = target;
         }
+        // Only a pixel that came in outside [0, 1] can leave outside it.
+        r[i] = x > 0 ? (x < 1 ? x : 1) : 0;
+        g[i] = y > 0 ? (y < 1 ? y : 1) : 0;
+        b[i] = z > 0 ? (z < 1 ? z : 1) : 0;
       }
     }
     if (mask) {
@@ -174,9 +240,19 @@ export function applyOps(ops, planes, n, blurred = []) {
           const m = mask[i];
           if (m >= 1) continue;
           const y = m > 0 ? before[i] + m * (plane[i] - before[i]) : before[i];
-          plane[i] = y > 0 ? (y < 1 ? y : 1) : 0;
+          plane[i] = soft ? limit(y) : y > 0 ? (y < 1 ? y : 1) : 0;
         }
       }
+    }
+  }
+}
+
+/** Clamp `n` pixels to [0, 1] in place: the last step in making a finished picture. */
+export function clipPlanes(planes, n) {
+  for (const plane of planes) {
+    for (let i = 0; i < n; i++) {
+      const x = plane[i];
+      plane[i] = x > 0 ? (x < 1 ? x : 1) : 0;
     }
   }
 }
@@ -212,9 +288,10 @@ export function buildMasks(image, ops) {
   return masks;
 }
 
-/** The result of the operations for a single pixel: an array of channel values. */
+/** The finished result of the operations for a single pixel: an array of channel values. */
 export function applyToPixel(ops, pixel) {
   const planes = pixel.map((value) => Float64Array.of(value));
   applyOps(ops, planes, 1);
+  clipPlanes(planes, 1);
   return planes.map((plane) => plane[0]);
 }

@@ -8,7 +8,7 @@
 //           pixels, as the picture stands when it reaches that mask;
 //   blur    a whole selection blurred into a mask (see stretch/mask.js).
 
-import { applyOps, compileStack } from '../stretch/apply.js';
+import { applyOps, clipPlanes, compileStack } from '../stretch/apply.js';
 import { blurMask, selectInto } from '../stretch/mask.js';
 
 let planes = []; // Float64 working copies, reused between chunks
@@ -80,6 +80,8 @@ self.onmessage = ({ data: message }) => {
       return;
     }
     applyOps(ops, active, count, blurred);
+    // Whatever a softly clipped layer left outside [0, 1] goes no further than this.
+    clipPlanes(active, count);
     const parts = ENCODERS[message.encoding](active, count, message.littleEndian);
     self.postMessage({ id, parts }, parts);
   } catch (error) {

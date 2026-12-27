@@ -2,9 +2,15 @@
 // beneath it. The x-range can be zoomed and panned, which is essential for linear data:
 // there the whole histogram lies below 0.001.
 //
+// The plot covers 0–1, and more where the data goes further: below 0 or above 1, as a layer
+// that clips softly leaves it (see stretch/apply.js). Those parts are drawn on a different
+// ground, to show that what lies there would be clipped from the picture.
+//
 // Set these before calling draw():
-//   source   { histograms(lo, hi, bins) → [{ counts, color, alpha? }], fit() → [lo, hi] }
-//   curve    (x) => y, or [{ fn, color }] for several curves; y runs 0–1 up the plot
+//   source   { histograms(lo, hi, bins) → [{ counts, color, alpha? }], fit() → [lo, hi],
+//              extent?() → [lo, hi], how far the data reaches (0–1 if it is not given) }
+//   curve    (x) => y, or [{ fn, color }] for several curves; y runs 0–1 up the plot, and
+//            a curve that goes above or below that leaves the plot
 //   markers  [{ id, value, fill, stroke? }] shown as triangles in a strip under the plot
 // and optionally: onMarkerDrag(id, value), overlay(ctx, view), onPointerDown/Move/Up and
 // onDoubleClick for custom interaction (see curves-editor.js).
@@ -19,6 +25,8 @@ const GUTTER = 6;
 const MIN_SPAN = 1e-9;
 const LOG_GAIN = 1000;
 const BACKGROUND = '#141414';
+const OUTSIDE = '#211a15'; // the ground beyond 0 and 1
+const EDGE = 'rgba(255, 200, 150, 0.28)'; // the lines at 0 and 1, where there is something beyond
 const GRID = 'rgba(255, 255, 255, 0.06)';
 const CURVE = '#ececec';
 const CURVE_HALO = 'rgba(0, 0, 0, 0.55)';
@@ -29,11 +37,13 @@ export class HistogramView {
   /**
    * `height` is that of the plot in CSS pixels; `inset` leaves room above output level 1
    * and below level 0 within it, for a view whose overlay draws points at those levels.
+   * Markers stay within 0–1 unless `freeMarkers`, which lets them go as far as the data.
    */
-  constructor({ height = 110, markerStrip = false, mode = 'fit', inset = 0 } = {}) {
+  constructor({ height = 110, markerStrip = false, mode = 'fit', inset = 0, freeMarkers = false } = {}) {
     this.plotHeight = height;
     this.inset = inset;
     this.markerStrip = markerStrip;
+    this.freeMarkers = freeMarkers;
     this.source = null;
     this.curve = null;
     this.markers = [];
@@ -44,7 +54,9 @@ export class HistogramView {
     this.onPointerUp = null;
     this.onDoubleClick = null;
 
-    this.mode = mode; // 'fit' follows the data, 'full' is 0–1, 'custom' is the user's range
+    // 'fit' follows the data, 'full' is 0–1, 'all' is everything there is (see bounds), and
+    // 'custom' is the user's range.
+    this.mode = mode;
     this.range = [0, 1];
     this.log = false;
     this.width = 0; // CSS pixels spanned by the range
@@ -57,6 +69,8 @@ export class HistogramView {
     });
     this.fitButton = tool('Fit', 'Fit the range to the data (double-click the plot)', () => this.setMode('fit'));
     this.fullButton = tool('0–1', 'Show the full range', () => this.setMode('full'));
+    this.allButton = tool('All', 'Show everything, with what lies below 0 and above 1', () => this.setMode('all'));
+    this.allButton.hidden = true;
     this.logButton = tool('Log', 'Logarithmic count scale', () => {
       this.log = !this.log;
       this.draw();
@@ -68,13 +82,27 @@ export class HistogramView {
         tool('−', 'Zoom out', () => this.zoomAbout((this.range[0] + this.range[1]) / 2, 2)),
         tool('+', 'Zoom in (or pinch, or Alt-scroll, over the plot)',
           () => this.zoomAbout((this.range[0] + this.range[1]) / 2, 0.5)),
-        this.fitButton, this.fullButton, this.logButton));
+        this.fitButton, this.fullButton, this.allButton, this.logButton));
 
     new ResizeObserver(() => this.draw()).observe(this.canvas);
     this.bindEvents();
   }
 
   // --- Geometry -----------------------------------------------------------
+
+  /** As far as the range can go: 0–1, and as far beyond as the data reaches. */
+  bounds() {
+    const extent = this.source?.extent?.();
+    return extent ? [Math.min(0, extent[0]), Math.max(1, extent[1])] : [0, 1];
+  }
+
+  /** The range nearest to [lo, hi] that lies within the bounds. */
+  within(lo, hi) {
+    const [least, most] = this.bounds();
+    const span = Math.min(hi - lo, most - least);
+    const start = Math.min(most - span, Math.max(least, lo));
+    return [start, start + span];
+  }
 
   /** CSS pixel x of a value. */
   xOf(value) {
@@ -109,19 +137,20 @@ export class HistogramView {
   /** Scale the visible span by `factor`, keeping `value` where it is. */
   zoomAbout(value, factor) {
     const [lo, hi] = this.range;
-    const span = Math.min(1, Math.max(MIN_SPAN, (hi - lo) * factor));
+    const [least, most] = this.bounds();
+    const span = Math.min(most - least, Math.max(MIN_SPAN, (hi - lo) * factor));
     const start = value - ((value - lo) / (hi - lo)) * span;
     this.setRange(start, start + span);
   }
 
+  /** Move the range along by `delta`, if there is anywhere for it to go. */
   panBy(delta) {
-    this.setRange(this.range[0] + delta, this.range[1] + delta);
+    const [least, most] = this.bounds();
+    if (this.range[1] - this.range[0] < most - least) this.setRange(this.range[0] + delta, this.range[1] + delta);
   }
 
   setRange(lo, hi) {
-    const span = hi - lo;
-    const start = Math.min(1 - span, Math.max(0, lo));
-    this.range = [start, start + span];
+    this.range = this.within(lo, hi);
     this.mode = 'custom';
     this.draw();
   }
@@ -138,15 +167,19 @@ export class HistogramView {
       canvas.width = Math.round(outer * dpr);
       canvas.height = Math.round(height * dpr);
     }
-    if (this.mode === 'fit') this.range = source.fit();
+    const [least, most] = this.bounds();
+    const beyond = least < 0 || most > 1; // whether there is anything outside 0–1
+    if (this.mode === 'fit') this.range = this.within(...source.fit());
     else if (this.mode === 'full') this.range = [0, 1];
+    else if (this.mode === 'all') this.range = [least, most];
+    else this.range = this.within(...this.range); // the data may no longer reach so far
     this.width = outer - 2 * GUTTER;
     const [lo, hi] = this.range;
 
-    // The plot's box covers the part of 0–1 that is in view: all of the canvas when zoomed
-    // in, but stopping at 0 or 1 where the range reaches them.
-    const left = Math.max(0, this.xOf(0));
-    const right = Math.min(outer, this.xOf(1));
+    // The plot's box covers the part of the bounds that is in view: all of the canvas when
+    // zoomed in, but stopping at either end of them where the range reaches it.
+    const left = Math.max(0, this.xOf(least));
+    const right = Math.min(outer, this.xOf(most));
     const top = this.yOf(1);
     const bottom = this.yOf(0);
 
@@ -155,6 +188,12 @@ export class HistogramView {
     ctx.clearRect(0, 0, outer, height);
     ctx.fillStyle = BACKGROUND;
     ctx.fillRect(left, top, right - left, bottom - top);
+    // What lies below 0 and above 1 is on a ground of its own.
+    const zero = clamp(this.xOf(0), left, right);
+    const one = clamp(this.xOf(1), left, right);
+    ctx.fillStyle = OUTSIDE;
+    if (zero > left) ctx.fillRect(left, top, zero - left, bottom - top);
+    if (one < right) ctx.fillRect(one, top, right - one, bottom - top);
 
     ctx.save();
     ctx.beginPath();
@@ -172,6 +211,18 @@ export class HistogramView {
       ctx.lineTo(right, y);
     }
     ctx.stroke();
+
+    if (beyond) {
+      ctx.strokeStyle = EDGE;
+      ctx.beginPath();
+      for (const edge of [zero, one]) {
+        if (edge <= left || edge >= right) continue;
+        const x = Math.round(edge) + 0.5;
+        ctx.moveTo(x, top);
+        ctx.lineTo(x, bottom);
+      }
+      ctx.stroke();
+    }
 
     const bins = Math.max(16, Math.round(right - left));
     this.drawHistograms(ctx, source.histograms(this.valueAt(left), this.valueAt(right), bins), left, right);
@@ -192,6 +243,8 @@ export class HistogramView {
     this.rangeLabel.textContent = `${formatSample(lo)} – ${formatSample(hi)}`;
     this.fitButton.setAttribute('aria-pressed', this.mode === 'fit');
     this.fullButton.setAttribute('aria-pressed', this.mode === 'full');
+    this.allButton.hidden = !beyond;
+    this.allButton.setAttribute('aria-pressed', this.mode === 'all');
     this.logButton.setAttribute('aria-pressed', this.log);
   }
 
@@ -238,7 +291,8 @@ export class HistogramView {
       ctx.beginPath();
       for (let x = left; ; x += 0.5) {
         const at = Math.min(x, right);
-        const y = this.yOf(clamp(fn(clamp(this.valueAt(at), 0, 1)), 0, 1));
+        // A curve that leaves 0–1 leaves the plot, but need not be followed far to do so.
+        const y = this.yOf(clamp(fn(this.valueAt(at)), -1, 2));
         if (x === left) ctx.moveTo(at, y);
         else ctx.lineTo(at, y);
         if (x >= right) break;
@@ -350,13 +404,13 @@ export class HistogramView {
         // Shift slows the marker to a tenth of the pointer's movement.
         drag.value += (point.x - drag.x) * perPixel * (event.shiftKey ? 0.1 : 1);
         drag.x = point.x;
-        this.onMarkerDrag?.(drag.id, clamp(drag.value, 0, 1));
+        this.onMarkerDrag?.(drag.id, clamp(drag.value, ...(this.freeMarkers ? this.bounds() : [0, 1])));
       } else if (drag.kind === 'custom') {
         this.onPointerMove?.(event, point);
       } else {
         const dx = point.x - drag.x;
         drag.x = point.x;
-        if (dx && hi - lo < 1) this.panBy(-dx * perPixel);
+        if (dx) this.panBy(-dx * perPixel);
       }
     });
 
@@ -379,7 +433,7 @@ export class HistogramView {
       } else if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
         event.preventDefault();
         const [lo, hi] = this.range;
-        if (hi - lo < 1) this.panBy((event.deltaX * (hi - lo)) / this.width);
+        this.panBy((event.deltaX * (hi - lo)) / this.width);
       }
     }, { passive: false });
 

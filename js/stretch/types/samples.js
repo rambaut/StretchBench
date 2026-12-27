@@ -19,7 +19,7 @@
 //              colours, and each amount gets a curve fitted to that colour's own samples.
 
 import { levels } from './levels.js';
-import { monotoneCubic } from './curves.js';
+import { monotoneCubic, tangents } from './curves.js';
 import { weightsOf } from '../weights.js';
 
 export const ZONES = ['background', 'dim', 'mid', 'bright'];
@@ -111,8 +111,11 @@ function completeBasis(directions) {
  *
  * A zone that is not brighter than the one below it, by measurement or by target, cannot
  * be honoured and is left out. Returns { fn, knots: [{ zone, x, y }], ignored: [zone…] }.
+ *
+ * Below the black point the curve stays at 0 and above 1 at 1, unless `soft` (the layer
+ * clips softly): then it runs on either way in a straight line, with the slope it has there.
  */
-export function zoneCurve({ background, black, levels: zoneLevels, targets }) {
+export function zoneCurve({ background, black, levels: zoneLevels, targets }, soft = false) {
   const ignored = [];
   if (!(background < 1) || !(background > black)) {
     return { fn: identity, knots: [], ignored: NEBULA_ZONES.filter((zone) => zoneLevels[zone] !== undefined) };
@@ -129,10 +132,15 @@ export function zoneCurve({ background, black, levels: zoneLevels, targets }) {
   }
   const scale = background - black;
   const warp = (x) => Math.log1p((x - black) / scale);
-  const cubic = monotoneCubic(
-    [0, ...knots.map((knot) => warp(knot.x)), warp(1)],
-    [0, ...knots.map((knot) => knot.y), 1]);
-  const fn = (x) => (x <= black ? 0 : x >= 1 ? 1 : cubic(warp(x)));
+  const xs = [0, ...knots.map((knot) => warp(knot.x)), warp(1)];
+  const ys = [0, ...knots.map((knot) => knot.y), 1];
+  const cubic = monotoneCubic(xs, ys);
+  if (!soft) return { fn: (x) => (x <= black ? 0 : x >= 1 ? 1 : cubic(warp(x))), knots, ignored };
+  // The slope at each end, as the warp turns it: its own slope at x is 1 / (x − black + scale).
+  const slopes = tangents(xs, ys);
+  const below = slopes[0] / scale;
+  const above = slopes.at(-1) / (1 - black + scale);
+  const fn = (x) => (x <= black ? (x - black) * below : x >= 1 ? 1 + (x - 1) * above : cubic(warp(x)));
   return { fn, knots, ignored };
 }
 
@@ -150,6 +158,8 @@ function zoneLevels(samples, valueOf) {
 
 /**
  * Everything the layer derives from its parameters and measurements:
+ * (A layer that clips softly, `layer.clip`, gets curves that run on past their ends and an
+ * operation that says so: see ../apply.js.)
  *   status   'unmeasured', 'empty' (no background sample; nothing is done), 'fallback' (no
  *            background sample, but the input is still linear, so a standard automatic
  *            stretch stands in to make the picture visible) or 'fitted'
@@ -168,6 +178,7 @@ function zoneLevels(samples, valueOf) {
 export function fit(layer, channels) {
   const params = layer.params[0];
   const { measured } = layer;
+  const soft = layer.clip === 'soft';
   const none = { status: 'unmeasured', op: null, parts: [], background: null, noise: null, alike: false, grain: null };
   if (!measured) return none;
 
@@ -180,8 +191,8 @@ export function fit(layer, channels) {
       mad: mean(measured.input.map((channel) => channel.mad)),
     };
     if (!(input.median < LINEAR_INPUT)) return { ...none, status: 'empty' };
-    const fn = levels.compile(levels.auto(input));
-    return { ...none, status: 'fallback', op: { kind: 'channels', fns: Array.from({ length: channels }, () => fn) } };
+    const fn = levels.compile(levels.auto(input), soft);
+    return { ...none, status: 'fallback', op: { kind: 'channels', fns: Array.from({ length: channels }, () => fn), soft } };
   }
 
   const all = Array.from({ length: channels }, (_, c) => c);
@@ -204,21 +215,21 @@ export function fit(layer, channels) {
       // One curve for every channel, so the background keeps whatever colour it has.
       const curve = zoneCurve({
         background: mean(background), black: mean(background) - shadows * mean(noise), levels: brightness, targets,
-      });
+      }, soft);
       return {
         ...result,
         grain: grainOf(all.map((c) => spread(curve.fn, background[c], noise[c]))),
-        op: { kind: 'channels', fns: all.map(() => curve.fn) },
+        op: { kind: 'channels', fns: all.map(() => curve.fn), soft },
         parts: [{ key: 'all', kind: 'channel', channel: null, colour: [1, 1, 1], ...curve }],
       };
     }
     const curves = all.map((c) => zoneCurve({
       background: background[c], black: background[c] - shadows * noise[c], levels: brightness, targets,
-    }));
+    }, soft));
     return {
       ...result,
       grain: grainOf(all.map((c) => spread(curves[c].fn, background[c], noise[c]))),
-      op: { kind: 'channels', fns: curves.map((curve) => curve.fn) },
+      op: { kind: 'channels', fns: curves.map((curve) => curve.fn), soft },
       parts: curves.map((curve, c) => ({ key: `channel-${c}`, kind: 'channel', channel: c, colour: PRIMARIES[c], ...curve })),
     };
   };
@@ -235,11 +246,11 @@ export function fit(layer, channels) {
       black: sky0 - shadows * sigma,
       levels: zoneLevels(nebula, (sample) => luminance(sample) - sky0),
       targets,
-    });
+    }, soft);
     return {
       ...result,
       grain: grainOf([spread(curve.fn, sky0, sigma)]),
-      op: { kind: 'luminance', fn: curve.fn, weights },
+      op: { kind: 'luminance', fn: curve.fn, weights, soft },
       parts: [{ key: 'luminance', kind: 'luminance', colour: [1, 1, 1], ...curve }],
     };
   }
@@ -316,7 +327,7 @@ export function fit(layer, channels) {
       black: 0,
       levels: entry ? zoneLevels(entry.own, amount(k)) : brightness,
       targets: entry ? { background: targets.background, ...entry.colour.targets } : targets,
-    });
+    }, soft);
   });
 
   const tint = params.neutral ? [1, 1, 1] : background.map((v) => v / (mean(background) || 1));
@@ -340,6 +351,7 @@ export function fit(layer, channels) {
     grain: grainOf(all.map((c) => Math.hypot(...passed.map((g, k) => g * matrixOut[c * 3 + k])))),
     op: {
       kind: 'mix',
+      soft,
       matrixIn,
       offsetIn: [0, 1, 2].map((k) => pedestals[k] - row(k).reduce((sum, a, c) => sum + a * background[c], 0)),
       fns: curves.map((curve) => curve.fn),

@@ -1,8 +1,11 @@
 // Controls for a Levels layer: black, midtone and white arrows under the input histogram.
+// Black and white can be put outside 0–1, as far as the data entering the layer goes: that
+// is how to bring back what a layer above, clipping softly, has left there.
 
 import { HistogramView } from './histogram-view.js';
 import { button, el, numberField } from './fields.js';
 import { levels } from '../stretch/types/levels.js';
+import { LIMIT } from '../stretch/domain.js';
 
 const MIN_RANGE = 1e-9; // smallest allowed white − black
 const MID_LIMIT = 1e-6;
@@ -23,7 +26,7 @@ export function levelsEditor(ctx) {
     mid: (value) => ctx.setParams({ mid: clamp(value, MID_LIMIT, 1 - MID_LIMIT) }),
   };
 
-  const view = new HistogramView({ height: 110, markerStrip: true });
+  const view = new HistogramView({ height: 110, markerStrip: true, freeMarkers: true });
   view.source = ctx.source;
   view.onMarkerDrag = (id, value) => {
     if (id !== 'mid') {
@@ -35,13 +38,17 @@ export function levelsEditor(ctx) {
     }
   };
 
-  const black = numberField({ label: 'Black', title: 'Input value mapped to 0', onChange: set.black });
+  const black = numberField({
+    label: 'Black', title: 'Input value mapped to 0', min: -LIMIT, max: LIMIT, onChange: set.black,
+  });
   const mid = numberField({
     label: 'Midtones',
     title: 'Fraction of the black–white range mapped to 0.5 (0.5 leaves midtones unchanged)',
     onChange: set.mid,
   });
-  const white = numberField({ label: 'White', title: 'Input value mapped to 1', onChange: set.white });
+  const white = numberField({
+    label: 'White', title: 'Input value mapped to 1', min: -LIMIT, max: LIMIT, onChange: set.white,
+  });
 
   // What Auto does, for the tooltips.
   const AUTO = 'Clip just below the background and bring the median up to 0.25';

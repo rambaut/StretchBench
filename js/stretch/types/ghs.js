@@ -3,7 +3,9 @@
 // A base curve T(x), chosen by the local intensity b, is applied either side of the
 // symmetry point SP: T(x - SP) above it and -T(SP - x) below. Below LP and above HP the
 // curve continues as a straight line with matching slope, protecting shadows and
-// highlights. The result is rescaled so that 0 maps to 0 and 1 to 1.
+// highlights. The result is rescaled so that 0 maps to 0 and 1 to 1. Those straight lines
+// carry the curve on outside [0, 1] as well, so it is the same curve whether its layer
+// clips softly or not.
 
 const clamp01 = (v) => Math.min(1, Math.max(0, v));
 const identity = (x) => x;

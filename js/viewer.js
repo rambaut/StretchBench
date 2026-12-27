@@ -6,7 +6,7 @@
 // built here by drawing every pixel's selection into a texture and blurring that, whenever
 // the mask's layer or one above it changes. The stretch then reads the mask's texture.
 
-import { GLSL_DOMAIN, TABLE_HEIGHT, TABLE_WIDTH } from './stretch/domain.js';
+import { GLSL_DOMAIN, TABLE_HEIGHT, TABLE_ROWS, TABLE_WIDTH, TABLE_WIDTH_BITS } from './stretch/domain.js';
 import { GLSL_SELECT, GLSL_SPLINE, MAX_RADIUS, blurPlan } from './stretch/mask.js';
 import {
   MAX_MASK_STAGES, MAX_MASK_TEXTURES, MAX_MIX_STAGES, MAX_STAGES, STAGE_CHANNELS, STAGE_MASK, STAGE_MIX,
@@ -52,6 +52,7 @@ uniform int uMode;
 uniform int uShowStage;        // a mask stage whose mask is shown in place of the picture, or -1
 uniform int uStageCount;
 uniform int uStageKind[${MAX_STAGES}];
+uniform int uStageSoft[${MAX_STAGES}];     // whether the stage clips softly (see stretch/apply.js)
 uniform vec3 uStageWeights[${MAX_STAGES}]; // luminance weights; for a mix or a mask, x is its index below
 uniform mat3 uMixIn[${MAX_MIX_STAGES}];
 uniform vec3 uMixInOffset[${MAX_MIX_STAGES}];
@@ -100,8 +101,14 @@ float maskLookup(int slot, vec2 at) {
   return maskSpline(slot, (at + 0.5) / cell - 0.5);
 }
 
+// What a stage clips its pixel to: [0, 1], or softly, only to the ends of the domain.
+vec3 clipStage(vec3 rgb, bool soft) {
+  return soft ? clamp(rgb, -DOMAIN_LIMIT, DOMAIN_LIMIT) : clamp(rgb, 0.0, 1.0);
+}
+
 // The stages of the stretch in turn; the twin of applyOps in stretch/apply.js. \`at\` is
-// where in the image the pixel is, which only masks care about.
+// where in the image the pixel is, which only masks care about. The pixel comes clamped to
+// [0, 1], and is not clamped again on the way out.
 vec3 stretch(vec3 rgb, vec2 at) {
   bool masked = false;
   float m = 1.0;
@@ -118,30 +125,34 @@ vec3 stretch(vec3 rgb, vec2 at) {
       if (building || stage == uShowStage) return vec3(m);
       continue;
     }
-    vec3 before = clamp(rgb, 0.0, 1.0);
+    bool soft = uStageSoft[stage] != 0;
+    vec3 before = rgb;
     if (kind == ${STAGE_CHANNELS}) {
       // A curve for each channel.
       rgb = vec3(transfer(rgb.r, stage, 0), transfer(rgb.g, stage, 1), transfer(rgb.b, stage, 2));
     } else if (kind == ${STAGE_MIX}) {
       // Three components of the pixel, a curve for each, and back to a pixel.
       int mixIndex = int(uStageWeights[stage].x);
-      vec3 parts = uMixIn[mixIndex] * clamp(rgb, 0.0, 1.0) + uMixInOffset[mixIndex];
+      vec3 parts = uMixIn[mixIndex] * rgb + uMixInOffset[mixIndex];
+      if (!soft) parts = clamp(parts, 0.0, 1.0);
       parts = vec3(transfer(parts.x, stage, 0), transfer(parts.y, stage, 1), transfer(parts.z, stage, 2));
-      rgb = clamp(uMixOut[mixIndex] * clamp(parts, 0.0, 1.0) + uMixOutOffset[mixIndex], 0.0, 1.0);
+      if (!soft) parts = clamp(parts, 0.0, 1.0);
+      rgb = uMixOut[mixIndex] * parts + uMixOutOffset[mixIndex];
     } else {
-      // A curve for the luminance, with the channels scaled alike to keep the colour.
-      rgb = clamp(rgb, 0.0, 1.0);
+      // A curve for the luminance, with the channels scaled alike to keep the colour. A
+      // hard stage holds the brightest channel at 1; a soft one lets it go past.
       float luminance = dot(rgb, uStageWeights[stage]);
-      float target = clamp(transfer(luminance, stage, 0), 0.0, 1.0);
+      float target = clipStage(vec3(transfer(luminance, stage, 0)), soft).x;
       if (luminance > 0.0) {
         float scale = target / luminance;
         float peak = max(rgb.r, max(rgb.g, rgb.b));
-        rgb = peak * scale > 1.0 ? rgb / peak : rgb * scale;
+        rgb = !soft && peak * scale > 1.0 ? rgb / peak : rgb * scale;
       } else {
         rgb = vec3(target);
       }
     }
-    if (masked && m < 1.0) rgb = m > 0.0 ? clamp(before + m * (rgb - before), 0.0, 1.0) : before;
+    rgb = clipStage(rgb, soft);
+    if (masked && m < 1.0) rgb = clipStage(m > 0.0 ? before + m * (rgb - before) : before, soft);
   }
   return rgb;
 }
@@ -150,14 +161,14 @@ void main() {
   if (uMode == ${MODE_SELECT}) {
     ivec2 p = ivec2(gl_FragCoord.xy);
     vec3 rgb = vec3(texelFetch(uChannel0, p, 0).r, texelFetch(uChannel1, p, 0).r, texelFetch(uChannel2, p, 0).r);
-    fragColor = vec4(stretch(rgb, vec2(p)).r);
+    fragColor = vec4(stretch(clamp(rgb, 0.0, 1.0), vec2(p)).r);
     return;
   }
   vec2 pixel = vec2(gl_FragCoord.x, uViewportHeight - gl_FragCoord.y);
   vec2 uv = (pixel - uOrigin) / (uScale * uImageSize);
   vec3 rgb = vec3(texture(uChannel0, uv).r, texture(uChannel1, uv).r, texture(uChannel2, uv).r);
   // At full size and beyond, every device pixel of an image pixel takes that pixel's weight.
-  rgb = stretch(rgb, uScale >= 1.0 ? floor(uv * uImageSize) : uv * uImageSize - 0.5);
+  rgb = stretch(clamp(rgb, 0.0, 1.0), uScale >= 1.0 ? floor(uv * uImageSize) : uv * uImageSize - 0.5);
   // The canvas holds 8 bits per channel. Dithering by half a step either way before it
   // rounds keeps smooth gradients from banding without changing their average level.
   float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
@@ -262,7 +273,8 @@ void main() {
 
 const UNIFORMS = [
   'uChannel0', 'uChannel1', 'uChannel2', 'uTransfer', 'uMask0', 'uMask1', 'uMask2', 'uMask3',
-  'uMaskSize', 'uMaskCell', 'uMode', 'uShowStage', 'uStageCount', 'uStageKind', 'uStageWeights',
+  'uMaskSize', 'uMaskCell', 'uMode', 'uShowStage', 'uStageCount', 'uStageKind', 'uStageSoft',
+  'uStageWeights',
   'uMixIn', 'uMixInOffset', 'uMixOut', 'uMixOutOffset', 'uMaskRange', 'uMaskWeights', 'uMaskHue',
   'uMaskOptions', 'uDither', 'uViewportHeight', 'uImageSize', 'uOrigin', 'uScale', 'uBackground',
 ];
@@ -530,10 +542,18 @@ export class Viewer {
     gl.activeTexture(gl.TEXTURE0 + TRANSFER_UNIT);
     gl.bindTexture(gl.TEXTURE_2D, this.transferTexture);
     for (let stage = from; stage < count; stage++) {
-      if (this.transfer.stages[stage].kind === STAGE_MASK) continue; // a mask has no table
-      gl.texSubImage2D(
-        gl.TEXTURE_2D, 0, 0, stage * TABLE_HEIGHT, TABLE_WIDTH, TABLE_HEIGHT, gl.RGBA, gl.FLOAT,
-        this.transfer.tables[stage]);
+      const { kind, span } = this.transfer.stages[stage];
+      if (kind === STAGE_MASK) continue; // a mask has no table
+      // Only the rows that the stage's span reaches, and a node beyond, have been filled
+      // (see Pipeline.program): the same rows of the node values and of the curvature terms.
+      const first = Math.max(0, span[0] - 1) >> TABLE_WIDTH_BITS;
+      const rows = Math.min(TABLE_ROWS - 1, (span[1] + 1) >> TABLE_WIDTH_BITS) - first + 1;
+      for (let block = 0; block < 2; block++) {
+        const row = block * TABLE_ROWS + first;
+        gl.texSubImage2D(
+          gl.TEXTURE_2D, 0, 0, stage * TABLE_HEIGHT + row, TABLE_WIDTH, rows, gl.RGBA, gl.FLOAT,
+          this.transfer.tables[stage], row * TABLE_WIDTH * 4);
+      }
     }
     this.transferFilled = Math.max(this.transferFilled, count);
   }
@@ -623,12 +643,14 @@ export class Viewer {
     gl.activeTexture(gl.TEXTURE0 + TRANSFER_UNIT);
     gl.bindTexture(gl.TEXTURE_2D, this.transferTexture);
     const kinds = [];
+    const softs = [];
     const weights = []; // per stage: its luminance weights, or its number among the mixes or masks
     const mixes = [];
     const masks = [];
     const textures = []; // the blurred masks that the stages read, by slot
     stages.forEach((stage, position) => {
       kinds.push(stage.kind);
+      softs.push(stage.soft ? 1 : 0);
       if (stage.kind === STAGE_MIX) {
         weights.push(mixes.length, 0, 0);
         mixes.push(stage.mix);
@@ -649,6 +671,7 @@ export class Viewer {
     gl.uniform1i(u.uStageCount, stages.length);
     if (stages.length) {
       gl.uniform1iv(u.uStageKind, kinds);
+      gl.uniform1iv(u.uStageSoft, softs);
       gl.uniform3fv(u.uStageWeights, weights);
     }
     if (mixes.length) {

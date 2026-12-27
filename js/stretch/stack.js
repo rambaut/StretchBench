@@ -1,7 +1,7 @@
 // The list of stretch layers, in the order they are applied. Plain data throughout, so a
 // stack can be serialised as JSON.
 //
-// A layer is { id, type, enabled, collapsed, linked, channel, mode, weights, params }:
+// A layer is { id, type, enabled, collapsed, linked, channel, mode, weights, clip, params }:
 //   params   one parameter object per image channel
 //   linked   the channels are kept identical; otherwise `channel` is the one that the
 //            layer's controls edit
@@ -10,6 +10,8 @@
 //            offers it, works on colours of the layer's own choosing. Luminance and
 //            colours layers are linked.
 //   weights  which luminance a luminance layer uses: 'rec709' or 'equal'
+//   clip     'hard' clips what the layer gives to [0, 1]; 'soft' keeps what is outside for
+//            the layers after it, and only the finished picture is clipped (see apply.js)
 // A layer of a type that measures the image also carries `measured` (see measure.js),
 // which follows from the rest and is not part of a snapshot. A Mask layer (types/mask.js)
 // changes nothing itself but decides where the layers after it act, until the next one.
@@ -65,6 +67,7 @@ export class Stack {
       channel: 0,
       mode: 'rgb',
       weights: 'rec709',
+      clip: 'hard',
       params: Array.from({ length: this.channels }, () => structuredClone(params)),
     };
     this.layers.push(layer);
@@ -152,6 +155,14 @@ export class Stack {
     const index = this.indexOf(id);
     if (index < 0 || this.layers[index].weights === weights) return;
     this.layers[index].weights = weights;
+    this.emit(index, true);
+  }
+
+  /** Choose how the layer clips what it gives: 'hard' or 'soft'. */
+  setClip(id, clip) {
+    const index = this.indexOf(id);
+    if (index < 0 || (this.layers[index].clip ?? 'hard') === clip) return;
+    this.layers[index].clip = clip;
     this.emit(index, true);
   }
 

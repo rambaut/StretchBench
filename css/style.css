@@ -1106,7 +1106,8 @@ button.layer-title {
   margin-left: 12px;
 }
 
-.masked-tag {
+.masked-tag,
+.soft-tag {
   flex: none;
   padding: 0 5px;
   border: 1px solid var(--border);
@@ -1116,7 +1117,8 @@ button.layer-title {
   line-height: 14px;
 }
 
-.layer.disabled .masked-tag {
+.layer.disabled .masked-tag,
+.layer.disabled .soft-tag {
   opacity: 0.45;
 }
 

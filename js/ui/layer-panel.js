@@ -10,7 +10,7 @@ import { ghsEditor } from './ghs-editor.js';
 import { samplesEditor } from './samples-editor.js';
 import { maskEditor } from './mask-editor.js';
 import { layerTypes } from '../stretch/types/index.js';
-import { applyToPixel, compileStack, isLuminance } from '../stretch/apply.js';
+import { applyToPixel, compileStack, isLuminance, isSoft } from '../stretch/apply.js';
 import { MAX_MASK_TEXTURES } from '../stretch/pipeline.js';
 import { formatPercent } from '../format.js';
 
@@ -46,13 +46,20 @@ function lineIcon(path, mirrored = false) {
   return svg;
 }
 
-/** A range that frames data whose bulk lies between `low` and `high`. */
-function fitRange(low, high) {
+/**
+ * A range that frames data whose bulk lies between `low` and `high`, within `extent`:
+ * 0–1, or further where the data goes further (see Pipeline.extent).
+ */
+function fitRange(low, high, extent = [0, 1]) {
   const span = high - low;
-  if (span >= 0.25) return [0, 1];
   const pad = Math.max(span * 0.25, 1e-9);
-  return [Math.max(0, low - pad), Math.min(1, high + pad)];
+  const from = Math.max(extent[0], low - pad);
+  const to = Math.min(extent[1], high + pad);
+  // Data that is spread out is seen against the whole of 0–1.
+  return span >= 0.25 ? [Math.min(0, from), Math.max(1, to)] : [from, to];
 }
+
+const clamp01 = (v) => Math.min(1, Math.max(0, v));
 
 /**
  * The part of a summary worth framing. Stars, bright cores and blank borders put the
@@ -127,11 +134,17 @@ export class LayerPanel {
    * Histogram source for the data entering the layer at `index()`. `layer`, if given, is the
    * layer whose card it is for: the channels it does not edit are dimmed, and when it works
    * on luminance (or, a mask, reads it) the luminance is shown over them.
+   *
+   * The data may reach outside 0–1 if a layer above clips softly, and the source says how
+   * far (`extent`), unless it is `clipped`: then it is for a view of 0–1 alone, as the
+   * finished picture is and as a mask sees its input.
    */
-  sourceAt(index, layer = null) {
+  sourceAt(index, layer = null, clipped = false) {
     const { pipeline } = this;
     const onLuminance = () => !!layer && pipeline.hasLuminance(index());
+    const extent = () => (clipped ? [0, 1] : pipeline.extent(index()));
     return {
+      extent,
       histograms: (lo, hi, bins) => {
         const k = index();
         const luminance = onLuminance();
@@ -146,7 +159,7 @@ export class LayerPanel {
         return series;
       },
       fit: () => {
-        if (onLuminance()) return fitRange(...bulk(pipeline.luminanceSummary(index())));
+        if (onLuminance()) return fitRange(...bulk(pipeline.luminanceSummary(index())), extent());
         let low = Infinity;
         let high = -Infinity;
         for (let c = 0; c < pipeline.channels; c++) {
@@ -154,7 +167,7 @@ export class LayerPanel {
           low = Math.min(low, from);
           high = Math.max(high, to);
         }
-        return fitRange(low, high);
+        return fitRange(low, high, extent());
       },
     };
   }
@@ -205,7 +218,11 @@ export class LayerPanel {
       pipeline: this.pipeline,
       params: () => stack.editedParams(layer),
       setParams: (patch) => stack.setParams(layer.id, patch),
-      curve: () => type.compile(stack.editedParams(layer)),
+      /** What the layer makes of a value: its curve, clipped as the layer clips. */
+      curve: () => {
+        const fn = type.compile(stack.editedParams(layer), isSoft(layer));
+        return isSoft(layer) ? fn : (x) => clamp01(fn(x));
+      },
       inputSummary: () => this.inputSummary(layer),
       /** Statistics of all the channels entering the layer taken together, and of each alone. */
       combinedSummary: () => this.summaryAt(stack.indexOf(layer.id), this.allChannels()),
@@ -216,7 +233,7 @@ export class LayerPanel {
         stack.setParams(layer.id, patch);
       },
       setEachParams: (patches) => stack.setEachParams(layer.id, patches),
-      source: this.sourceAt(() => stack.indexOf(layer.id), layer),
+      source: this.sourceAt(() => stack.indexOf(layer.id), layer, layer.type === 'mask'),
       channels: () => stack.channels,
       index: () => stack.indexOf(layer.id),
       sync: () => this.sync(),
@@ -315,6 +332,17 @@ export class LayerPanel {
               action: () => stack.setWeights(layer.id, 'equal'),
             });
         }
+        if (layer.type !== 'mask') {
+          // A mask changes nothing, so has nothing to clip.
+          items.push(
+            { separator: true },
+            { label: 'Clip to 0–1', checked: !isSoft(layer), action: () => stack.setClip(layer.id, 'hard') },
+            {
+              label: 'Clip softly: keep what is outside 0–1 for the layers below',
+              checked: isSoft(layer),
+              action: () => stack.setClip(layer.id, 'soft'),
+            });
+        }
         items.push({ separator: true }, { label: 'Delete', action: () => stack.remove(layer.id) });
         openMenu(more, items);
       },
@@ -325,9 +353,14 @@ export class LayerPanel {
       class: 'masked-tag', textContent: 'masked', hidden: true,
       title: 'This layer acts only where the Mask layer above it selects',
     });
+    const softTag = el('span', {
+      class: 'soft-tag', textContent: 'soft', hidden: true,
+      title: 'This layer clips softly: what it puts below 0 or above 1 is kept for the layers below, '
+        + 'and clipped only in the finished picture',
+    });
     card.element = el('article', { class: `layer type-${layer.type}` },
       el('header', { class: 'layer-header' },
-        grip, enabled, title, maskedTag,
+        grip, enabled, title, maskedTag, softTag,
         channelButtons.length
           ? el('div', { class: 'channel-select', role: 'group', 'aria-label': 'Channels' }, ...channelButtons)
           : null,
@@ -344,6 +377,7 @@ export class LayerPanel {
       card.element.classList.toggle('disabled', !layer.enabled);
       card.element.classList.toggle('collapsed', layer.collapsed);
       title.setAttribute('aria-expanded', !layer.collapsed);
+      softTag.hidden = !isSoft(layer);
       const active = layer.mode !== 'rgb' ? layer.mode : layer.linked ? 'all' : String(layer.channel);
       for (const option of channelButtons) option.setAttribute('aria-pressed', option.value === active);
     };
@@ -432,7 +466,8 @@ export class LayerPanel {
   createResult() {
     const { pipeline, stack } = this;
     const output = new HistogramView({ height: 80, mode: 'full' });
-    output.source = this.sourceAt(() => pipeline.stages.length);
+    // The finished picture is clipped to 0–1, whatever the last layer leaves outside.
+    output.source = this.sourceAt(() => pipeline.stages.length, null, true);
     const transfer = new HistogramView({ height: 110 });
     transfer.source = this.sourceAt(() => 0);
     const clipping = el('p', { class: 'result-note' });

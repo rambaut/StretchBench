@@ -1,7 +1,9 @@
 // Curves: a smooth curve through control points. The interpolant is a monotone piecewise
 // cubic (Fritsch–Carlson, as in PCHIP), so it never overshoots between points.
 
-const clamp01 = (v) => Math.min(1, Math.max(0, v));
+import { LIMIT } from '../domain.js';
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export const MIN_POINT_GAP = 1e-9;
 
 function endTangent(h0, h1, d0, d1) {
@@ -11,7 +13,8 @@ function endTangent(h0, h1, d0, d1) {
   return m;
 }
 
-function tangents(xs, ys) {
+/** The slope of the monotone cubic through (xs[i], ys[i]) at each of the points (two at least). */
+export function tangents(xs, ys) {
   const n = xs.length;
   const h = [];
   const d = [];
@@ -37,16 +40,19 @@ function tangents(xs, ys) {
 
 /**
  * The monotone cubic through (xs[i], ys[i]), with xs increasing, as a function. Outside
- * the first and last point it is flat.
+ * the first and last point it is flat, or with `extend` runs on in a straight line with
+ * the slope it has there.
  */
-export function monotoneCubic(xs, ys) {
+export function monotoneCubic(xs, ys, extend = false) {
   if (xs.length === 0) return (x) => x;
   if (xs.length === 1) return () => ys[0];
   const m = tangents(xs, ys);
   const last = xs.length - 1;
+  const before = extend ? m[0] : 0;
+  const after = extend ? m[last] : 0;
   return (x) => {
-    if (x <= xs[0]) return ys[0];
-    if (x >= xs[last]) return ys[last];
+    if (x <= xs[0]) return before ? ys[0] + before * (x - xs[0]) : ys[0];
+    if (x >= xs[last]) return after ? ys[last] + after * (x - xs[last]) : ys[last];
     let lo = 0;
     let hi = last;
     while (hi - lo > 1) {
@@ -63,10 +69,13 @@ export function monotoneCubic(xs, ys) {
   };
 }
 
-/** Sort points by input, clamp them to the unit square and drop coincident inputs. */
+/**
+ * Sort points by input, clamp their outputs to [0, 1] and their inputs to what a value
+ * can be (see domain.js), and drop coincident inputs.
+ */
 export function normalisePoints(points) {
   const sorted = points
-    .map(([x, y]) => [clamp01(x), clamp01(y)])
+    .map(([x, y]) => [clamp(x, -LIMIT, LIMIT), clamp(y, 0, 1)])
     .sort((p, q) => p[0] - q[0]);
   return sorted.filter((p, i) => i === 0 || p[0] - sorted[i - 1][0] >= MIN_POINT_GAP);
 }
@@ -75,7 +84,10 @@ export const curves = {
   id: 'curves',
   name: 'Curves',
 
-  /** `points` are [input, output] pairs. Outside the first and last point the curve is flat. */
+  /**
+   * `points` are [input, output] pairs. Outside the first and last point the curve is flat,
+   * unless the layer clips softly: then it runs straight on.
+   */
   defaults: () => ({ points: [[0, 0], [1, 1]] }),
 
   normalise(params) {
@@ -86,8 +98,8 @@ export const curves = {
     return points.length >= 2 ? { points } : curves.defaults();
   },
 
-  compile({ points }) {
+  compile({ points }, soft = false) {
     const pts = normalisePoints(points);
-    return monotoneCubic(pts.map((p) => p[0]), pts.map((p) => p[1]));
+    return monotoneCubic(pts.map((p) => p[0]), pts.map((p) => p[1]), soft);
   },
 };

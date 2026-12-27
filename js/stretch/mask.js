@@ -4,7 +4,9 @@
 // of weight 0 as it was, changes a pixel of weight 1 as usual, and in between mixes the
 // two: old + weight × (new − old). The weight is found in two steps.
 //
-//   Selection  From the pixel itself, as it arrives at the mask layer. Its level (its
+//   Selection  From the pixel itself, as it arrives at the mask layer and as it would be
+//              shown: clamped to [0, 1], whatever a softly clipped layer has let through
+//              (see apply.js). Its level (its
 //              luminance, or its value in a mono image) is compared with a range given by
 //              four levels a ≤ b ≤ c ≤ d: the weight rises from 0 at a to 1 at b, stays 1
 //              up to c and falls to 0 at d. If the mask is limited to a range of hues, the
@@ -56,13 +58,17 @@ export function selection({ channels, weights, range, hue, invert }) {
     if (level > c) m *= level >= d ? 0 : (d - level) / (d - c);
     return m;
   };
+  const shown = (v) => (v > 0 ? (v < 1 ? v : 1) : 0);
   if (channels === 1) {
     return (value) => {
-      const m = inRange(value);
+      const m = inRange(shown(value));
       return invert ? 1 - m : m;
     };
   }
-  return (r, g, bl) => {
+  return (red, green, blue) => {
+    const r = shown(red);
+    const g = shown(green);
+    const bl = shown(blue);
     let m = inRange(wr * r + wg * g + wb * bl);
     if (hue && m > 0) {
       const max = Math.max(r, g, bl);

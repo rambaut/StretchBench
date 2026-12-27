@@ -23,10 +23,16 @@
 // samples, since what it does to a pixel depends on the pixel's weight. The weights of a
 // blurred mask depend on the rest of the picture and are asked of `masks`, which is the
 // viewer: it builds such masks on the GPU.
+//
+// A layer clips what it gives either to [0, 1] or, softly, only to the ends of the domain
+// (see apply.js). The state says how far the data may reach as a result: `bounds`, the
+// least and greatest that any pixel can be, and `span`, the nodes between which the run's
+// node values are worked out. After hard layers that is [0, 1] and the nodes ZERO to ONE,
+// so only a stack with soft layers pays for the rest of the domain.
 
 import {
-  CELL_COUNT, NODE_COUNT, TABLE_BLOCK, TABLE_WIDTH, TABLE_HEIGHT, cellCurvature, locate,
-  nodeValues,
+  CELL_COUNT, LIMIT, NODE_COUNT, ONE, TABLE_BLOCK, TABLE_WIDTH, TABLE_HEIGHT, ZERO, cellCurvature, cellOf,
+  locate, nodeValues,
 } from './domain.js';
 import { isBlurredMask, layerOp } from './apply.js';
 import { HUE_BINS, hueBin, selectInto } from './mask.js';
@@ -50,10 +56,50 @@ export const STAGE_MIX = 2;
 export const STAGE_MASK = 3;
 
 const clamp01 = (v) => (v > 0 ? (v < 1 ? v : 1) : 0); // also maps NaN to 0
+/** Clamp to the ends of the domain: all the clipping that a soft layer does. Maps NaN to 0. */
+const limit = (v) => (v > -LIMIT ? (v < LIMIT ? v : LIMIT) : v <= -LIMIT ? -LIMIT : 0);
 
-function applyLayer(fn, input, output) {
-  for (let i = 0; i < NODE_COUNT; i++) output[i] = clamp01(fn(input[i]));
+/** The nodes, first and last, between which every value from `lo` to `hi` is placed. */
+function spanOf([lo, hi]) {
+  let from = Math.floor(locate(lo));
+  // A value at the very top is counted in the cell above its node, except 1 (see cellOf).
+  let to = hi === 1 ? ONE : Math.min(CELL_COUNT, Math.floor(locate(hi)) + 1);
+  if (to - from < 2) {
+    to = Math.min(CELL_COUNT, from + 2);
+    from = Math.min(from, to - 2);
+  }
+  return [from, to];
+}
+
+// Where the data can be after a layer that clips hard, and after one that clips softly.
+const UNIT = [0, 1];
+const FULL = [-LIMIT, LIMIT];
+const UNIT_SPAN = spanOf(UNIT);
+const FULL_SPAN = spanOf(FULL);
+
+/**
+ * Put node values through a layer's curve, clipping as the layer does, for the nodes of
+ * `span`. The rest of `output` is left as it was: nothing looks there.
+ */
+function applyLayer(fn, input, output, soft, [from, to]) {
+  if (soft) for (let i = from; i <= to; i++) output[i] = limit(fn(input[i]));
+  else for (let i = from; i <= to; i++) output[i] = clamp01(fn(input[i]));
   return output;
+}
+
+/** The least and greatest of the node values of some channels over a span. */
+function rangeOf(values, [from, to]) {
+  let lo = Infinity;
+  let hi = -Infinity;
+  values.forEach((channel, c) => {
+    if (values.indexOf(channel) < c) return;
+    for (let i = from; i <= to; i++) {
+      const v = channel[i];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  });
+  return [lo, hi];
 }
 
 const cellScratch = new Uint32Array(CELL_COUNT);
@@ -203,7 +249,7 @@ export class Pipeline {
     this.stats = []; // exact statistics of the image, per channel
     this.nodes = nodeValues();
     this.initial = null; // the state of the data entering the first layer
-    this.stages = []; // per layer: { id, kind, after, lum?, mix?, solo?, mask? }
+    this.stages = []; // per layer: { id, kind, after, soft?, lum?, mix?, solo?, mask? }
     this.buffers = new Map(); // layer id → arrays reused between updates
     this.maxStages = MAX_STAGES; // the viewer may lower this to what its GPU can hold
     this.gpuStages = []; // what was last put in each table: { key, source }, by position
@@ -235,6 +281,8 @@ export class Pipeline {
       positions: null,
       mask: null,
       summaries: [],
+      bounds: UNIT,
+      span: UNIT_SPAN,
     };
     const { samples, indices } = takeSamples(image, SAMPLE_COUNT);
     this.initial.samples = samples;
@@ -296,10 +344,13 @@ export class Pipeline {
       if (twin < c) {
         values[c] = values[twin];
       } else {
-        values[c] = applyLayer(op.fns[c], previous[c], buffers.values[c] ??= new Float64Array(NODE_COUNT));
+        values[c] = applyLayer(
+          op.fns[c], previous[c], buffers.values[c] ??= new Float64Array(NODE_COUNT), op.soft, before.span);
       }
     }
-    return { id: layer.id, kind: 'channels', after: { ...before, values, summaries: [] } };
+    // How far a soft layer lets the data go is how far the next stage's table has to reach.
+    const bounds = op.soft ? rangeOf(values, before.span) : UNIT;
+    return { id: layer.id, kind: 'channels', soft: !!op.soft, after: { ...before, values, bounds, summaries: [] } };
   }
 
   /**
@@ -318,14 +369,16 @@ export class Pipeline {
       dist: all.map(() => new Float64Array(CELL_COUNT)),
     };
     const { mask } = before;
+    const soft = !!op.soft;
+    const clip = soft ? limit : clamp01;
+    const span = spanOf(before.bounds); // the curves are entered with the pixels as they arrive
     const weight = this.total / n;
-    const last = CELL_COUNT - 1;
     const curves = [];
     const zeros = [];
     const ones = [];
     for (const c of all) {
       const twin = op.fns.indexOf(op.fns[c]);
-      const curve = curves[c] = twin < c ? curves[twin] : applyLayer(op.fns[c], this.nodes, solo.values[c]);
+      const curve = curves[c] = twin < c ? curves[twin] : applyLayer(op.fns[c], this.nodes, solo.values[c], soft, span);
       const values = before.values[c];
       const untouched = values === this.nodes;
       const samples = before.samples[c];
@@ -339,16 +392,18 @@ export class Pipeline {
       for (let i = 0; i < n; i++) {
         const x = untouched ? samples[i] : valueAt(values, positions[i]);
         const m = mask[i];
-        let y = x;
+        let y;
         if (m > 0) {
           const full = valueAt(curve, untouched ? positions[i] : locate(x));
-          y = m >= 1 ? full : clamp01(x + m * (full - x));
+          y = m >= 1 ? full : clip(x + m * (full - x));
+        } else {
+          y = clip(x);
         }
         out[i] = y;
         const position = outPositions[i] = locate(y);
-        counts[position < last ? position | 0 : last] += weight;
-        if (y <= 0) zero += weight;
-        else if (y >= 1) one += weight;
+        counts[cellOf(position)] += weight;
+        if (y === 0) zero += weight;
+        else if (y === 1) one += weight;
       }
       zeros[c] = zero;
       ones[c] = one;
@@ -356,7 +411,7 @@ export class Pipeline {
     return {
       id: layer.id,
       kind: 'solo',
-      solo: { values: curves },
+      solo: { values: curves, span, soft },
       after: {
         values: all.map(() => this.nodes),
         dist: { counts: solo.dist, occupied: solo.dist.map(occupiedCells), zeros, ones },
@@ -364,6 +419,8 @@ export class Pipeline {
         positions: solo.positions,
         mask,
         summaries: [],
+        bounds: soft ? FULL : UNIT,
+        span: soft ? FULL_SPAN : UNIT_SPAN,
       },
     };
   }
@@ -371,7 +428,8 @@ export class Pipeline {
   /**
    * A mask layer leaves the data as it is and sets the weights that the layers after it
    * are applied with (none, if it selects everything). The sampled pixels are brought up
-   * to date to find their selection, and to count what the layer's card shows: the
+   * to date, and clamped to [0, 1] as a mask sees them (see mask.js), to find their
+   * selection and to count what the layer's card shows: the
    * luminance that the level range is compared with, and the hues present. A blurred mask
    * is then built by `masks`, which gives back the samples' weights in it; without that,
    * the selection stands in unblurred. Only MAX_MASK_TEXTURES blurred masks are built at
@@ -391,20 +449,19 @@ export class Pipeline {
       const values = before.values[c];
       const positions = before.positions[c];
       const out = scratch.samples[c];
-      if (values === this.nodes) out.set(samples);
-      else for (let i = 0; i < n; i++) out[i] = valueAt(values, positions[i]);
+      if (values === this.nodes) for (let i = 0; i < n; i++) out[i] = clamp01(samples[i]);
+      else for (let i = 0; i < n; i++) out[i] = clamp01(valueAt(values, positions[i]));
     });
     const weight = this.total / n;
     let lum = null;
     if (colour) {
       const [wr, wg, wb] = op.weights;
       const [r, g, b] = scratch.samples;
-      const last = CELL_COUNT - 1;
       scratch.counts.fill(0);
       scratch.hues.fill(0);
       for (let i = 0; i < n; i++) {
         const position = locate(wr * r[i] + wg * g[i] + wb * b[i]);
-        scratch.counts[position < last ? position | 0 : last] += weight;
+        scratch.counts[cellOf(position)] += weight;
         // Hues are counted by how colourful the pixel is, so that noise about grey counts for little.
         const bin = hueBin(r[i], g[i], b[i]);
         if (bin >= 0) scratch.hues[bin] += Math.max(r[i], g[i], b[i]) - Math.min(r[i], g[i], b[i]);
@@ -456,9 +513,11 @@ export class Pipeline {
       positions: [0, 1, 2].map(() => new Float64Array(n)),
       dist: [0, 1, 2].map(() => new Float64Array(CELL_COUNT)),
     };
-    const curve = applyLayer(fn, this.nodes, lum.values);
+    const soft = !!op.soft;
+    const clip = soft ? limit : clamp01;
+    const span = spanOf(before.bounds); // a pixel's luminance lies within what its channels do
+    const curve = applyLayer(fn, this.nodes, lum.values, soft, span);
     const weight = this.total / n; // image pixels that each sample stands for
-    const last = CELL_COUNT - 1;
     lum.counts.fill(0);
     for (const counts of lum.dist) counts.fill(0);
     const zeros = [0, 0, 0];
@@ -481,11 +540,12 @@ export class Pipeline {
       const b0 = b;
       const luminance = wr * r + wg * g + wb * b;
       const position = locate(luminance);
-      lum.counts[position < last ? position | 0 : last] += weight;
+      lum.counts[cellOf(position)] += weight;
       const target = valueAt(curve, position);
       if (luminance > 0) {
         const scale = target / luminance;
-        const peak = Math.max(r, g, b);
+        // A soft layer scales the pixel whatever that does to its brightest channel.
+        const peak = soft ? 0 : Math.max(r, g, b);
         if (peak * scale > 1) {
           r /= peak;
           g /= peak;
@@ -498,12 +558,15 @@ export class Pipeline {
       } else {
         r = g = b = target;
       }
+      r = clip(r);
+      g = clip(g);
+      b = clip(b);
       if (mask && mask[i] < 1) {
         // Through a mask the pixel goes only part of the way.
         const m = mask[i];
-        r = m > 0 ? clamp01(r0 + m * (r - r0)) : r0;
-        g = m > 0 ? clamp01(g0 + m * (g - g0)) : g0;
-        b = m > 0 ? clamp01(b0 + m * (b - b0)) : b0;
+        r = clip(m > 0 ? r0 + m * (r - r0) : r0);
+        g = clip(m > 0 ? g0 + m * (g - g0) : g0);
+        b = clip(m > 0 ? b0 + m * (b - b0) : b0);
       }
       outR[i] = r;
       outG[i] = g;
@@ -511,15 +574,15 @@ export class Pipeline {
       const pr = outPositionsR[i] = locate(r);
       const pg = outPositionsG[i] = locate(g);
       const pb = outPositionsB[i] = locate(b);
-      countsR[pr < last ? pr | 0 : last] += weight;
-      countsG[pg < last ? pg | 0 : last] += weight;
-      countsB[pb < last ? pb | 0 : last] += weight;
-      if (r <= 0) zeros[0] += weight;
-      else if (r >= 1) ones[0] += weight;
-      if (g <= 0) zeros[1] += weight;
-      else if (g >= 1) ones[1] += weight;
-      if (b <= 0) zeros[2] += weight;
-      else if (b >= 1) ones[2] += weight;
+      countsR[cellOf(pr)] += weight;
+      countsG[cellOf(pg)] += weight;
+      countsB[cellOf(pb)] += weight;
+      if (r === 0) zeros[0] += weight;
+      else if (r === 1) ones[0] += weight;
+      if (g === 0) zeros[1] += weight;
+      else if (g === 1) ones[1] += weight;
+      if (b === 0) zeros[2] += weight;
+      else if (b === 1) ones[2] += weight;
     }
 
     return {
@@ -528,6 +591,8 @@ export class Pipeline {
       lum: {
         values: curve,
         weights,
+        span,
+        soft,
         counts: lum.counts,
         occupied: occupiedCells(lum.counts),
         summary: null,
@@ -539,6 +604,8 @@ export class Pipeline {
         positions: lum.positions,
         mask,
         summaries: [],
+        bounds: soft ? FULL : UNIT,
+        span: soft ? FULL_SPAN : UNIT_SPAN,
       },
     };
   }
@@ -558,11 +625,15 @@ export class Pipeline {
       positions: [0, 1, 2].map(() => new Float64Array(n)),
       dist: [0, 1, 2].map(() => new Float64Array(CELL_COUNT)),
     };
+    const soft = !!op.soft;
+    const clip = soft ? limit : clamp01;
+    // A hard mix clamps its components to [0, 1] on their way into the curves.
+    const span = soft ? FULL_SPAN : UNIT_SPAN;
     // Components that share a curve share its node values, as channels do.
     const curves = [];
     for (let k = 0; k < 3; k++) {
       const twin = op.fns.indexOf(op.fns[k]);
-      curves.push(twin < k ? curves[twin] : applyLayer(op.fns[k], this.nodes, mix.values[k]));
+      curves.push(twin < k ? curves[twin] : applyLayer(op.fns[k], this.nodes, mix.values[k], soft, span));
     }
     const [curve0, curve1, curve2] = curves;
     const [a0, a1, a2, a3, a4, a5, a6, a7, a8] = op.matrixIn;
@@ -570,7 +641,6 @@ export class Pipeline {
     const [b0, b1, b2, b3, b4, b5, b6, b7, b8] = op.matrixOut;
     const [q0, q1, q2] = op.offsetOut;
     const weight = this.total / n;
-    const last = CELL_COUNT - 1;
     for (const counts of mix.counts) counts.fill(0);
     for (const counts of mix.dist) counts.fill(0);
     const zeros = [0, 0, 0];
@@ -589,23 +659,23 @@ export class Pipeline {
       const pr = untouched[0] ? samplesR[i] : valueAt(valuesR, positionsR[i]);
       const pg = untouched[1] ? samplesG[i] : valueAt(valuesG, positionsG[i]);
       const pb = untouched[2] ? samplesB[i] : valueAt(valuesB, positionsB[i]);
-      const p0 = locate(clamp01(a0 * pr + a1 * pg + a2 * pb + o0));
-      const p1 = locate(clamp01(a3 * pr + a4 * pg + a5 * pb + o1));
-      const p2 = locate(clamp01(a6 * pr + a7 * pg + a8 * pb + o2));
-      counts0[p0 < last ? p0 | 0 : last] += weight;
-      counts1[p1 < last ? p1 | 0 : last] += weight;
-      counts2[p2 < last ? p2 | 0 : last] += weight;
+      const p0 = locate(clip(a0 * pr + a1 * pg + a2 * pb + o0));
+      const p1 = locate(clip(a3 * pr + a4 * pg + a5 * pb + o1));
+      const p2 = locate(clip(a6 * pr + a7 * pg + a8 * pb + o2));
+      counts0[cellOf(p0)] += weight;
+      counts1[cellOf(p1)] += weight;
+      counts2[cellOf(p2)] += weight;
       const c0 = valueAt(curve0, p0);
       const c1 = valueAt(curve1, p1);
       const c2 = valueAt(curve2, p2);
-      let r = clamp01(b0 * c0 + b1 * c1 + b2 * c2 + q0);
-      let g = clamp01(b3 * c0 + b4 * c1 + b5 * c2 + q1);
-      let b = clamp01(b6 * c0 + b7 * c1 + b8 * c2 + q2);
+      let r = clip(b0 * c0 + b1 * c1 + b2 * c2 + q0);
+      let g = clip(b3 * c0 + b4 * c1 + b5 * c2 + q1);
+      let b = clip(b6 * c0 + b7 * c1 + b8 * c2 + q2);
       if (mask && mask[i] < 1) {
         const m = mask[i];
-        r = m > 0 ? clamp01(pr + m * (r - pr)) : pr;
-        g = m > 0 ? clamp01(pg + m * (g - pg)) : pg;
-        b = m > 0 ? clamp01(pb + m * (b - pb)) : pb;
+        r = clip(m > 0 ? pr + m * (r - pr) : pr);
+        g = clip(m > 0 ? pg + m * (g - pg) : pg);
+        b = clip(m > 0 ? pb + m * (b - pb) : pb);
       }
       outR[i] = r;
       outG[i] = g;
@@ -613,15 +683,15 @@ export class Pipeline {
       const xr = outPositionsR[i] = locate(r);
       const xg = outPositionsG[i] = locate(g);
       const xb = outPositionsB[i] = locate(b);
-      countsR[xr < last ? xr | 0 : last] += weight;
-      countsG[xg < last ? xg | 0 : last] += weight;
-      countsB[xb < last ? xb | 0 : last] += weight;
-      if (r <= 0) zeros[0] += weight;
-      else if (r >= 1) ones[0] += weight;
-      if (g <= 0) zeros[1] += weight;
-      else if (g >= 1) ones[1] += weight;
-      if (b <= 0) zeros[2] += weight;
-      else if (b >= 1) ones[2] += weight;
+      countsR[cellOf(xr)] += weight;
+      countsG[cellOf(xg)] += weight;
+      countsB[cellOf(xb)] += weight;
+      if (r === 0) zeros[0] += weight;
+      else if (r === 1) ones[0] += weight;
+      if (g === 0) zeros[1] += weight;
+      else if (g === 1) ones[1] += weight;
+      if (b === 0) zeros[2] += weight;
+      else if (b === 1) ones[2] += weight;
     }
 
     return {
@@ -633,6 +703,8 @@ export class Pipeline {
         offsetIn: op.offsetIn,
         matrixOut: op.matrixOut,
         offsetOut: op.offsetOut,
+        span,
+        soft,
         counts: mix.counts,
         occupied: [],
         summaries: [],
@@ -644,6 +716,8 @@ export class Pipeline {
         positions: mix.positions,
         mask,
         summaries: [],
+        bounds: soft ? FULL : UNIT,
+        span: soft ? FULL_SPAN : UNIT_SPAN,
       },
     };
   }
@@ -688,14 +762,17 @@ export class Pipeline {
 
   /**
    * The stack as a list of stages for the viewer's shader, or null when nothing is applied:
-   * { stages: [{ kind, weights, mix, mask }], tables, dirtyFrom, truncated, unblurred }.
+   * { stages: [{ kind, weights, mix, mask, soft, span }], tables, dirtyFrom, truncated, unblurred }.
    * A run of per-channel layers is one STAGE_CHANNELS stage whose table holds a curve per
    * channel, and so is a single such layer under a mask; a luminance layer is a
    * STAGE_LUMINANCE stage with its curve in the table's first channel; a mix is a STAGE_MIX
    * stage with a curve per component and, in `mix`, its matrices and offsets; a mask layer
-   * is a STAGE_MASK stage with no table and, in `mask`, its operation. `tables` holds one
-   * Float32Array per stage (RGBA texels: node values, then cell curvature terms; see
-   * domain.js). Those before `dirtyFrom` are unchanged since they were last handed over.
+   * is a STAGE_MASK stage with no table and, in `mask`, its operation. `soft` says that the
+   * stage clips softly (see apply.js; for a run, that its last layer does). `tables` holds
+   * one Float32Array per stage (RGBA texels: node values, then cell curvature terms; see
+   * domain.js), filled between the nodes of the stage's `span`, which is as far as the
+   * stage can be asked, and for one node more either way, where the end values are held.
+   * Those before `dirtyFrom` are unchanged since they were last handed over.
    * `truncated` says that the viewer cannot take every stage, and `unblurred` that some
    * mask's blur could not be built: 'crowded' if only for want of room among the
    * MAX_MASK_TEXTURES, 'unable' if the viewer could not make one, and otherwise false.
@@ -714,22 +791,24 @@ export class Pipeline {
     for (let k = 0; k < upTo; k++) {
       const stage = this.stages[k];
       if (stage.kind === 'channels') {
-        run = { key: `${stage.id}:run`, layer: k, kind: STAGE_CHANNELS, values: stage.after.values };
+        run = {
+          key: `${stage.id}:run`, layer: k, kind: STAGE_CHANNELS, values: stage.after.values,
+          span: stage.after.span, soft: stage.soft,
+        };
       } else if (stage.kind === 'solo') {
         endRun();
-        list.push({ key: `${stage.id}:solo`, layer: k, kind: STAGE_CHANNELS, values: stage.solo.values });
+        const { values, span, soft } = stage.solo;
+        list.push({ key: `${stage.id}:solo`, layer: k, kind: STAGE_CHANNELS, values, span, soft });
       } else if (stage.kind === 'luminance') {
         endRun();
-        list.push({
-          key: `${stage.id}:lum`, layer: k, kind: STAGE_LUMINANCE, values: [stage.lum.values],
-          weights: stage.lum.weights,
-        });
+        const { values, weights, span, soft } = stage.lum;
+        list.push({ key: `${stage.id}:lum`, layer: k, kind: STAGE_LUMINANCE, values: [values], weights, span, soft });
       } else if (stage.kind === 'mix') {
         endRun();
-        const { matrixIn, offsetIn, matrixOut, offsetOut } = stage.mix;
+        const { matrixIn, offsetIn, matrixOut, offsetOut, span, soft } = stage.mix;
         list.push({
           key: `${stage.id}:mix`, layer: k, kind: STAGE_MIX, values: stage.mix.values,
-          mix: { matrixIn, offsetIn, matrixOut, offsetOut },
+          mix: { matrixIn, offsetIn, matrixOut, offsetOut }, span, soft,
         });
       } else if (stage.kind === 'mask') {
         endRun();
@@ -781,7 +860,8 @@ export class Pipeline {
     if (upTo === this.stages.length) this.gpuStages.length = list.length;
     if (list.length === 0) return null;
     return {
-      stages: list.map(({ kind, weights = [0, 0, 0], mix = null, mask = null }) => ({ kind, weights, mix, mask })),
+      stages: list.map(({ kind, weights = [0, 0, 0], mix = null, mask = null, soft = false, span = null }) => (
+        { kind, weights, mix, mask, soft, span })),
       tables: this.tables,
       dirtyFrom,
       truncated,
@@ -789,19 +869,31 @@ export class Pipeline {
     };
   }
 
-  fillTable(out, { kind, values }) {
+  fillTable(out, { kind, values, span: [from, to] }) {
     const columns = kind === STAGE_LUMINANCE ? 1 : 3;
+    // One node more either way holds the end values, for a pixel that rounding has put a
+    // hair outside the span.
+    const first = Math.max(0, from - 1);
+    const last = Math.min(CELL_COUNT, to + 1);
+    const terms = TABLE_BLOCK * 4; // where the curvature terms start
     for (let c = 0; c < columns; c++) {
       const source = values[Math.min(c, values.length - 1)];
       const twin = values.indexOf(source);
       if (twin < c) {
         // Same curve as an earlier channel: copy its column.
-        for (let o = 0; o < out.length; o += 4) out[o + c] = out[o + twin];
+        for (let o = first * 4; o <= last * 4; o += 4) {
+          out[o + c] = out[o + twin];
+          out[terms + o + c] = out[terms + o + twin];
+        }
         continue;
       }
-      const curvature = cellCurvature(source, this.curvature);
-      for (let i = 0, o = c; i < NODE_COUNT; i++, o += 4) out[o] = source[i];
-      for (let i = 0, o = TABLE_BLOCK * 4 + c; i < CELL_COUNT; i++, o += 4) out[o] = curvature[i];
+      const curvature = cellCurvature(source, this.curvature, from, to);
+      for (let i = from, o = from * 4 + c; i <= to; i++, o += 4) out[o] = source[i];
+      for (let i = from, o = terms + from * 4 + c; i < to; i++, o += 4) out[o] = curvature[i];
+      out[first * 4 + c] = source[from];
+      out[last * 4 + c] = source[to];
+      out[terms + first * 4 + c] = from > first ? 0 : curvature[from];
+      out[terms + to * 4 + c] = 0;
     }
   }
 
@@ -820,9 +912,10 @@ export class Pipeline {
       const { values, dist } = state;
       const summary = summarise(values[c], dist.counts[c], dist.occupied[c], this.total);
       if (state.dist === this.initial.dist && values[c] === this.nodes) {
-        // Untouched data: use the exact statistics computed when the image was loaded.
+        // Untouched data: use the exact statistics computed when the image was loaded. Its
+        // extremes are of the file's samples, which a stack takes clamped to [0, 1].
         const { min, max, median, mad } = this.stats[c];
-        Object.assign(summary, { min, max, median, mad });
+        Object.assign(summary, { min: clamp01(min), max: clamp01(max), median, mad });
       }
       state.summaries[c] = summary;
     }
@@ -855,28 +948,49 @@ export class Pipeline {
     return mix.summaries[c] ??= summarise(this.nodes, mix.counts[c], mix.occupied[c], this.total);
   }
 
-  /** Fractions of channel c's pixels at exactly 0 and exactly 1 in the final output. */
+  /**
+   * How far the data entering layer k reaches, as a range to show it over: [0, 1], made
+   * wider to take in whatever a softly clipped layer above has left outside.
+   */
+  extent(k) {
+    const index = Math.min(k, this.stages.length);
+    const { bounds } = this.stateBefore(index);
+    if (bounds[0] >= 0 && bounds[1] <= 1) return [0, 1];
+    let lo = 0;
+    let hi = 1;
+    for (let c = 0; c < this.channels; c++) {
+      const { min, max } = this.summary(index, c);
+      lo = Math.min(lo, min);
+      hi = Math.max(hi, max);
+    }
+    return [Math.max(-LIMIT, lo), Math.min(LIMIT, hi)];
+  }
+
+  /**
+   * Fractions of channel c's pixels that are black and that are white in the finished
+   * picture: at 0 or 1, or beyond them where the last layers clip softly.
+   */
   clipping(c) {
     const { values, dist } = this.stateBefore(this.stages.length);
     const counts = dist.counts[c];
     const occupied = dist.occupied[c];
     let black = 0;
     let white = 0;
-    let firstCell = false; // whether the cells at the ends of the range have been counted
-    let lastCell = false;
+    let zeroCell = false; // whether the cells that hold the pixels at 0 and at 1 have been counted
+    let oneCell = false;
     for (let j = 0; j < occupied.length; j++) {
       const cell = occupied[j];
       if (values[c][cell] <= 0 && values[c][cell + 1] <= 0) {
         black += counts[cell];
-        if (cell === 0) firstCell = true;
+        if (cell === ZERO) zeroCell = true;
       } else if (values[c][cell] >= 1 && values[c][cell + 1] >= 1) {
         white += counts[cell];
-        if (cell === CELL_COUNT - 1) lastCell = true;
+        if (cell === ONE - 1) oneCell = true;
       }
     }
-    // Pixels that entered the run at exactly 0 or 1 and are still there.
-    if (!firstCell && values[c][0] <= 0) black += dist.zeros[c];
-    if (!lastCell && values[c][CELL_COUNT] >= 1) white += dist.ones[c];
+    // Pixels that entered the run at exactly 0 or 1 and are still there, or beyond.
+    if (!zeroCell && values[c][ZERO] <= 0) black += dist.zeros[c];
+    if (!oneCell && values[c][ONE] >= 1) white += dist.ones[c];
     return { black: black / this.total, white: white / this.total };
   }
 }

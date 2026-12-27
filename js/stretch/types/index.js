@@ -3,7 +3,10 @@
 // A type is pure maths, usable on any thread:
 //   id, name            (and optionally `label`, a shorter name for the layer's card)
 //   defaults(summary?)  → parameters for a new layer; `summary` describes the layer's input
-//   compile(params)     → (x) => y, a function on [0, 1]; results are clamped by the caller
+//   compile(params, soft?) → (x) => y, a function of any x a value can be (see ../domain.js);
+//                       results are clamped by the caller. With `soft` the layer clips
+//                       softly (see ../apply.js), and the curve should run on past its
+//                       ends instead of levelling off there
 //   normalise(params)   → valid parameters from anything read from a file
 //   auto?(summary)      → parameters fitted to the layer's input statistics
 // A type that is more than one curve also has

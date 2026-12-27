@@ -1,11 +1,13 @@
 // Controls for a Curves layer: control points edited directly on the plot.
 //
 // Click the plot to add a point on the curve and drag it; double-click a point (or press
-// Delete) to remove it.
+// Delete) to remove it. A point's input can be anywhere the plot goes, which is beyond 0–1
+// when a layer above clips softly; its output stays within 0–1.
 
 import { HistogramView } from './histogram-view.js';
 import { button, el, numberField } from './fields.js';
 import { curves, MIN_POINT_GAP } from '../stretch/types/curves.js';
+import { LIMIT } from '../stretch/domain.js';
 
 const HIT_RADIUS = 9; // CSS pixels
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -27,9 +29,10 @@ export function curvesEditor(ctx) {
   /** Limits on a point's input so that it stays between its neighbours. */
   const inputLimits = (index, all) => {
     const gap = Math.max(MIN_POINT_GAP, (view.range[1] - view.range[0]) / Math.max(1, view.width));
+    const [least, most] = view.bounds();
     return [
-      index > 0 ? all[index - 1][0] + gap : 0,
-      index < all.length - 1 ? all[index + 1][0] - gap : 1,
+      index > 0 ? all[index - 1][0] + gap : least,
+      index < all.length - 1 ? all[index + 1][0] - gap : most,
     ];
   };
 
@@ -76,7 +79,7 @@ export function curvesEditor(ctx) {
     let index = hit(point);
     if (index < 0) {
       // Add a point where the curve passes under the pointer, ready to be dragged.
-      const x = clamp(point.value, 0, 1);
+      const x = clamp(point.value, ...view.bounds());
       const next = copy();
       const gap = (view.range[1] - view.range[0]) / Math.max(1, view.width);
       if (next.some(([px]) => Math.abs(px - x) < Math.max(MIN_POINT_GAP, gap))) return true;
@@ -108,7 +111,7 @@ export function curvesEditor(ctx) {
   });
 
   const input = numberField({
-    label: 'Input', onChange: (value) => selected >= 0 && movePoint(selected, value, points()[selected][1]),
+    label: 'Input', min: -LIMIT, max: LIMIT, onChange: (value) => selected >= 0 && movePoint(selected, value, points()[selected][1]),
   });
   const output = numberField({
     label: 'Output', onChange: (value) => selected >= 0 && movePoint(selected, points()[selected][0], value),

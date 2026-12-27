@@ -13,12 +13,27 @@
 // that matters because a stretch can amplify the input by a factor of 10^4 or more. The
 // same integer arithmetic runs in JavaScript (`locate`) and in the fragment shader
 // (`GLSL_DOMAIN`).
+//
+// A layer that clips softly (see apply.js) hands on values outside [0, 1], so the domain
+// goes further: up to LIMIT in the same way, EXTRA_BINADES more binades, and below 0 as
+// the mirror image of what is above it. The nodes are numbered in increasing order of
+// value from -LIMIT to LIMIT: node ZERO is 0 and node ONE is 1, and between those two the
+// domain is the same as it would be without the rest. (From 1 up float32 has no room for
+// OFFSET, which is left out there.)
 
 export const MANTISSA_BITS = 12;
-export const BINADES = 24;
+export const BINADES = 24; // of [0, 1]
+export const EXTRA_BINADES = 4; // beyond 1
+/** The furthest from 0 that a value can be: a softly clipped layer is clipped here. */
+export const LIMIT = 2 ** EXTRA_BINADES;
 export const CELLS_PER_BINADE = 1 << MANTISSA_BITS;
-export const CELL_COUNT = BINADES * CELLS_PER_BINADE;
+const UNIT_CELLS = BINADES * CELLS_PER_BINADE; // cells of [0, 1]
+const SIDE_CELLS = (BINADES + EXTRA_BINADES) * CELLS_PER_BINADE; // cells of [0, LIMIT]
+export const CELL_COUNT = 2 * SIDE_CELLS;
 export const NODE_COUNT = CELL_COUNT + 1;
+/** The nodes that stand for 0 and for 1. */
+export const ZERO = SIDE_CELLS;
+export const ONE = ZERO + UNIT_CELLS;
 
 export const OFFSET = 2 ** -BINADES;
 export const SHIFT = 23 - MANTISSA_BITS; // float32 mantissa bits below a cell
@@ -31,7 +46,7 @@ const FRACTION_SCALE = 1 / (1 << SHIFT);
 // cell the curve is  mix(a, b, f) + q * f * (1 - f),  where a and b are the node values at
 // its ends, f the fraction through it and q the curvature term. The texture holds one
 // table per stage of the stretch (see Pipeline.program), stacked TABLE_HEIGHT rows apart.
-export const TABLE_WIDTH_BITS = 9;
+export const TABLE_WIDTH_BITS = 10;
 export const TABLE_WIDTH = 1 << TABLE_WIDTH_BITS;
 export const TABLE_ROWS = Math.ceil(NODE_COUNT / TABLE_WIDTH);
 export const TABLE_HEIGHT = 2 * TABLE_ROWS;
@@ -42,19 +57,34 @@ const u32 = new Uint32Array(f32.buffer);
 
 /** Input value at node i (0 … CELL_COUNT). */
 export function nodeValue(i) {
-  // In float32, 1 + OFFSET rounds to 1, so the last node stands for x = 1.
-  if (i >= CELL_COUNT) return 1;
-  const binade = Math.floor(i / CELLS_PER_BINADE);
-  return 2 ** (binade - BINADES) * (1 + (i % CELLS_PER_BINADE) / CELLS_PER_BINADE) - OFFSET;
+  if (i < ZERO) return -nodeValue(2 * ZERO - i);
+  const above = i - ZERO;
+  const binade = Math.floor(above / CELLS_PER_BINADE);
+  const t = 2 ** (binade - BINADES) * (1 + (above % CELLS_PER_BINADE) / CELLS_PER_BINADE);
+  // In float32, 1 + OFFSET rounds to 1, so node ONE stands for x = 1.
+  return above >= UNIT_CELLS ? t : t - OFFSET;
 }
 
-/** Position of x in node units: the cell number plus the fraction within the cell. */
+/**
+ * Position of x in node units: the cell number plus the fraction within the cell. Values
+ * beyond LIMIT either way are placed at the end of the domain.
+ */
 export function locate(x) {
-  f32[0] = (x < 0 ? 0 : x > 1 ? 1 : x) + OFFSET;
+  const size = x < 0 ? -x : x;
+  f32[0] = size >= 1 ? (size < LIMIT ? size : LIMIT) : size + OFFSET;
   const bits = u32[0];
   const cell = (bits >>> SHIFT) - BASE;
-  if (cell >= CELL_COUNT) return CELL_COUNT;
-  return cell + (bits & FRACTION_MASK) * FRACTION_SCALE;
+  const above = cell >= SIDE_CELLS ? SIDE_CELLS : cell + (bits & FRACTION_MASK) * FRACTION_SCALE;
+  return x < 0 ? ZERO - above : ZERO + above;
+}
+
+/**
+ * The cell that a position is counted in. A value of exactly 1 belongs to the cell below
+ * it, with the rest of [0, 1], and one at the end of the domain to the last cell.
+ */
+export function cellOf(position) {
+  if (position === ONE) return ONE - 1;
+  return position < CELL_COUNT ? position | 0 : CELL_COUNT - 1;
 }
 
 /**
@@ -78,8 +108,11 @@ export function interpolate(values, x, curvature = null) {
  * twice the smaller (and dropped if they disagree in sign), so the term fades out next to
  * a corner such as a clipping point instead of ringing. Capping it at the cell's rise
  * keeps the interpolant monotone.
+ *
+ * `from` and `to` are the first and last node of the part of the domain that the function
+ * is sampled on (at least two cells): only the cells between them are given a term.
  */
-export function cellCurvature(values, out = new Float64Array(CELL_COUNT)) {
+export function cellCurvature(values, out = new Float64Array(CELL_COUNT), from = 0, to = CELL_COUNT) {
   const x = nodeValues();
   // Second derivative at interior node i, allowing for unequal spacing at binade joins.
   const second = (i) => {
@@ -87,9 +120,9 @@ export function cellCurvature(values, out = new Float64Array(CELL_COUNT)) {
     const h1 = x[i + 1] - x[i];
     return (2 * ((values[i + 1] - values[i]) / h1 - (values[i] - values[i - 1]) / h0)) / (h0 + h1);
   };
-  let left = second(1); // stands in for node 0, which has no left neighbour
-  for (let cell = 0; cell < CELL_COUNT; cell++) {
-    const right = cell + 1 < CELL_COUNT ? second(cell + 1) : left;
+  let left = second(from + 1); // stands in for the first node, which has no left neighbour
+  for (let cell = from; cell < to; cell++) {
+    const right = cell + 1 < to ? second(cell + 1) : left;
     let q = 0;
     if (left * right > 0) {
       const h = x[cell + 1] - x[cell];
@@ -119,7 +152,8 @@ export function nodeValues() {
 
 /**
  * Count the samples falling in each cell: the base histogram from which every later
- * histogram is derived. Returns one Uint32Array(CELL_COUNT) per channel.
+ * histogram is derived. Returns one Uint32Array(CELL_COUNT) per channel. The samples are
+ * taken as clipped to [0, 1], which is how a stack takes them.
  */
 export function computeHistograms(data, pixelCount, channels) {
   const CHUNK = 1 << 14;
@@ -137,7 +171,7 @@ export function computeHistograms(data, pixelCount, channels) {
       }
       for (let j = 0; j < n; j++) {
         const cell = (bits[j] >>> SHIFT) - BASE;
-        histogram[cell < CELL_COUNT ? cell : CELL_COUNT - 1]++;
+        histogram[ZERO + (cell < UNIT_CELLS ? cell : UNIT_CELLS - 1)]++;
       }
     }
     histograms.push(histogram);
@@ -149,20 +183,27 @@ export function computeHistograms(data, pixelCount, channels) {
 export const GLSL_DOMAIN = `
 const uint DOMAIN_SHIFT = ${SHIFT}u;
 const uint DOMAIN_BASE = ${BASE}u;
-const uint DOMAIN_CELLS = ${CELL_COUNT}u;
+const uint DOMAIN_SIDE = ${SIDE_CELLS}u; // cells either side of 0
 const float DOMAIN_OFFSET = ${OFFSET.toExponential(12)};
+const float DOMAIN_LIMIT = ${LIMIT.toFixed(1)};
 
 // The cell containing x, and the fraction of the way through it.
 uint locate(float x, out float fraction) {
-  float t = clamp(x, 0.0, 1.0) + DOMAIN_OFFSET;
-  uint bits = floatBitsToUint(t);
+  float size = min(abs(x), DOMAIN_LIMIT);
+  uint bits = floatBitsToUint(size >= 1.0 ? size : size + DOMAIN_OFFSET);
   uint cell = (bits >> DOMAIN_SHIFT) - DOMAIN_BASE;
-  if (cell >= DOMAIN_CELLS) {
-    fraction = 1.0;
-    return DOMAIN_CELLS - 1u;
+  float f = float(bits & ${FRACTION_MASK}u) * ${FRACTION_SCALE.toExponential(12)};
+  if (cell >= DOMAIN_SIDE) {
+    cell = DOMAIN_SIDE - 1u;
+    f = 1.0;
   }
-  fraction = float(bits & ${FRACTION_MASK}u) * ${FRACTION_SCALE.toExponential(12)};
-  return cell;
+  // Below 0 the cells are those above it in reverse, each run through backwards.
+  if (x < 0.0) {
+    fraction = 1.0 - f;
+    return DOMAIN_SIDE - 1u - cell;
+  }
+  fraction = f;
+  return DOMAIN_SIDE + cell;
 }
 
 // Entry \`index\` of a stage's node-value block (0) or cell-curvature block (1).
