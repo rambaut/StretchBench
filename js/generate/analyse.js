@@ -1,0 +1,485 @@
+// Measurements of a linear image, for the stack generator (generate.js) to fit layers to.
+//
+// What a stretch has to know about a picture is where its background sits and how noisy
+// that is, and how far above it the object reaches. All of it is found from a sample of
+// the image's pixels, scattered evenly over the frame:
+//
+//   noise       per channel, how far single pixels scatter: the spread of the difference
+//               between a pixel and the mean of its surroundings, over the darker half of
+//               the frame. Nothing as broad as nebulosity comes into that.
+//   background  per channel, the level of the sky: the first peak of the histogram coming
+//               up from the dark side. That is the median in a picture that is mostly sky,
+//               but not in one that a nebula half fills, where the median is nebula. If
+//               that peak is far wider than the noise could make it, it is not sky at all
+//               (the object fills the frame, or the sky has a gradient), and the darkest
+//               few percent of the picture are taken for the background instead.
+//   floor       per channel, the level that one pixel in a thousand is below: how far the
+//               dark end reaches, where it reaches further than the noise would take it.
+//   sets        groups of the sampled pixels that the generator follows through the stack
+//               it is building: the background, and the object's dim, middling, bright
+//               and brightest parts, for the pixel as a whole and for each channel by itself. They are
+//               chosen by each pixel's surroundings (the mean of a small box about it), in
+//               which faint nebulosity stands clear of the noise as it does to the eye,
+//               and hold the pixels' own values.
+//   stars       whether the picture has stars in it: small, sharp peaks are counted in
+//               tiles spread over the frame.
+//
+// Nothing here touches the page: it is given an image as loaded (see io/load.js) and
+// returns numbers.
+
+const SAMPLE_COUNT = 1 << 17;
+const BOX = 3; // the surroundings of a sample are the (2 × BOX + 1)² pixels about it
+const SET_SIZE = 2048; // pixels kept of each part of the object
+const BACKGROUND_SIZE = 4096; // and of the background
+const MIN_BAND = 24; // a part of the object is never fewer of the sampled pixels than this
+const MIN_NOISE = 1e-6;
+
+/**
+ * What counts as the object: a sample whose surroundings stand above the background by
+ * this many sigmas of their own noise, and by OBJECT_NOISE of a single pixel's, which is
+ * about what shows in a picture.
+ */
+const OBJECT_SIGMAS = 4;
+const OBJECT_NOISE = 1;
+/** Sigmas within which every channel must be for a sample to be background. */
+const BACKGROUND_SIGMAS = 2;
+/** The share of the picture taken for background where there is no sky to find. */
+const DARKEST = 0.02;
+/** With too little object to measure, the brightest of the frame stands in for it. */
+const MIN_OBJECT = 0.001; // of the frame
+const STAND_IN = 0.01; // of the frame
+
+/**
+ * The parts of the object, as ranges of its pixels ranked by brightness: `bright` is its
+ * bright end, which a stretch places, and `top` the very brightest of it, which a stretch
+ * must not burn out. Where there are stars they are the brightest of all, so both are
+ * looked for lower down.
+ */
+const PARTS = {
+  dim: [0.15, 0.35],
+  body: [0.4, 0.6],
+  bright: [0.96, 0.995],
+  brightStars: [0.86, 0.95],
+  top: [0.997, 0.9995],
+  topStars: [0.97, 0.99],
+};
+
+const STAR_GRID = 8; // tiles each way
+const STAR_TILE = 128; // pixels each way, at most
+const STAR_EDGE = 7; // pixels of a tile's edge in which no star is looked for
+const STAR_SIGMAS = 8;
+const STAR_RING = 6; // pixels from a star's peak at which it has faded: its surroundings
+const STAR_INNER = 3; // and at which it must be well on the way
+/** Stars to the megapixel from which a picture is taken to have stars. */
+const STARS_PRESENT = 40;
+
+const cache = new WeakMap();
+
+/** The measurements of an image (see above), worked out once. */
+export function analyseImage(image) {
+  let found = cache.get(image);
+  if (!found) cache.set(image, found = analyse(image));
+  return found;
+}
+
+const quantile = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.round(q * (sorted.length - 1))))];
+
+/** How many of the sorted values are below `value`. */
+function countBelow(sorted, value) {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/**
+ * Sampled pixels: one from each of SAMPLE_COUNT equal runs of the image, at a scrambled
+ * place within its run. A pixel that is 0 in every channel is no part of the picture (the
+ * border left by stacking) and is passed over. Returns the number kept, their own values
+ * per channel (`raw`), and the mean of each one's surroundings (`smooth`).
+ */
+function takeSample(image) {
+  const { width, height, channels, data } = image;
+  const pixels = width * height;
+  const count = Math.min(SAMPLE_COUNT, pixels);
+  const raw = Array.from({ length: channels }, () => new Float64Array(count));
+  const smooth = Array.from({ length: channels }, () => new Float64Array(count));
+  let n = 0;
+  for (let i = 0; i < count; i++) {
+    const start = Math.floor((i * pixels) / count);
+    const length = Math.max(1, Math.floor(((i + 1) * pixels) / count) - start);
+    const index = start + ((Math.imul(i, 0x9e3779b1) >>> 0) % length);
+    let lit = false;
+    for (let c = 0; c < channels; c++) {
+      const v = data[c * pixels + index];
+      raw[c][n] = v > 0 ? (v < 1 ? v : 1) : 0;
+      if (v > 0) lit = true;
+    }
+    if (!lit) continue;
+    const x = index % width;
+    const y = (index - x) / width;
+    const x0 = Math.max(0, x - BOX);
+    const x1 = Math.min(width - 1, x + BOX);
+    const y0 = Math.max(0, y - BOX);
+    const y1 = Math.min(height - 1, y + BOX);
+    for (let c = 0; c < channels; c++) {
+      let sum = 0;
+      let used = 0;
+      for (let row = y0; row <= y1; row++) {
+        const base = c * pixels + row * width;
+        for (let column = x0; column <= x1; column++) {
+          const v = data[base + column];
+          if (v > 0) {
+            sum += v < 1 ? v : 1;
+            used++;
+          }
+        }
+      }
+      smooth[c][n] = used ? sum / used : raw[c][n];
+    }
+    n++;
+  }
+  return { n, raw: raw.map((plane) => plane.subarray(0, n)), smooth: smooth.map((plane) => plane.subarray(0, n)) };
+}
+
+/**
+ * The level of the first peak of the values' histogram, coming up from the dark side, that
+ * is a fair share as high as the highest: the sky, where there is any.
+ */
+function firstPeak(sorted) {
+  const lo = quantile(sorted, 0.001);
+  const hi = quantile(sorted, 0.9);
+  // A first idea of the sky's spread, from how the darkest tenth is spaced.
+  const scale = (quantile(sorted, 0.1) - quantile(sorted, 0.025)) / 0.678;
+  if (!(hi > lo) || !(scale > 0)) return quantile(sorted, 0.5);
+  const width = Math.max(scale / 3, (hi - lo) / 4096);
+  const bins = Math.ceil((hi - lo) / width) + 1;
+  let counts = new Float64Array(bins);
+  for (let i = countBelow(sorted, lo); i < sorted.length && sorted[i] <= hi; i++) {
+    counts[Math.floor((sorted[i] - lo) / width)]++;
+  }
+  const raw = counts;
+  // Three passes of a five-bin mean come close to a Gaussian about one `scale` wide.
+  for (let pass = 0; pass < 3; pass++) {
+    const out = new Float64Array(bins);
+    for (let i = 0; i < bins; i++) {
+      let sum = 0;
+      for (let j = Math.max(0, i - 2); j <= Math.min(bins - 1, i + 2); j++) sum += counts[j];
+      out[i] = sum / 5;
+    }
+    counts = out;
+  }
+  let top = 0;
+  for (let i = 0; i < bins; i++) top = Math.max(top, counts[i]);
+  const reach = 6; // bins either side within which a peak must be the highest
+  let peak = -1;
+  for (let i = 0; i < bins && peak < 0; i++) {
+    if (counts[i] < 0.4 * top) continue;
+    let highest = true;
+    for (let j = Math.max(0, i - reach); j <= Math.min(bins - 1, i + reach) && highest; j++) {
+      if (counts[j] > counts[i]) highest = false;
+    }
+    if (highest) peak = i;
+  }
+  if (peak < 0) return quantile(sorted, 0.5);
+  // The middle of what lies within a `scale` of the peak, to better than a bin.
+  let sum = 0;
+  let weight = 0;
+  for (let j = Math.max(0, peak - 3); j <= Math.min(bins - 1, peak + 3); j++) {
+    sum += raw[j] * (lo + (j + 0.5) * width);
+    weight += raw[j];
+  }
+  return weight > 0 ? sum / weight : lo + (peak + 0.5) * width;
+}
+
+/** The spread (sigma) of the sorted values about `centre`, from those below it. */
+function spreadBelow(sorted, centre) {
+  const below = countBelow(sorted, centre);
+  if (below < 16) return MIN_NOISE;
+  return Math.max(MIN_NOISE, 1.4826 * (centre - sorted[below >> 1]));
+}
+
+/**
+ * How far single pixels scatter (sigma): from the difference between each sampled pixel
+ * and the mean of the `box` pixels about it, itself among them, over the samples whose
+ * surroundings are no brighter than `upTo`.
+ */
+function pixelNoise(raw, smooth, upTo, box) {
+  const apart = [];
+  for (let i = 0; i < raw.length; i++) if (smooth[i] <= upTo) apart.push(Math.abs(raw[i] - smooth[i]));
+  if (apart.length < 16) return MIN_NOISE;
+  const sorted = Float64Array.from(apart).sort();
+  return Math.max(MIN_NOISE, 1.4826 * sorted[sorted.length >> 1] * Math.sqrt(box / (box - 1)));
+}
+
+/** The `key` of each of the `members` (indices of sampled pixels), in order: for `band`. */
+function ranked(members, key) {
+  const sorted = new Float64Array(members.length);
+  for (let i = 0; i < members.length; i++) sorted[i] = key[members[i]];
+  return sorted.sort();
+}
+
+/**
+ * Up to `limit` of the `members` whose `key` is within the range [lo, hi] of ranks among
+ * them, spread evenly through those. `sorted` is ranked(members, key).
+ */
+function band(members, key, sorted, [lo, hi], limit) {
+  const m = members.length;
+  if (m === 0) return new Uint32Array(0);
+  let first = Math.floor(lo * (m - 1));
+  let last = Math.ceil(hi * (m - 1));
+  const short = Math.min(MIN_BAND, m) - (last - first + 1);
+  if (short > 0) {
+    first = Math.max(0, Math.min(first - Math.ceil(short / 2), m - Math.min(MIN_BAND, m)));
+    last = Math.min(m - 1, first + Math.min(MIN_BAND, m) - 1);
+  }
+  const from = sorted[first];
+  const to = sorted[last];
+  const chosen = [];
+  for (let i = 0; i < m; i++) {
+    const value = key[members[i]];
+    if (value >= from && value <= to) chosen.push(members[i]);
+  }
+  if (chosen.length <= limit) return Uint32Array.from(chosen);
+  const out = new Uint32Array(limit);
+  for (let i = 0; i < limit; i++) out[i] = chosen[Math.floor((i * chosen.length) / limit)];
+  return out;
+}
+
+/** The sampled pixels whose `key` is among the highest `share` of all. */
+function brightest(key, n, share) {
+  const sorted = Float64Array.from(key.subarray(0, n)).sort();
+  const from = quantile(sorted, 1 - share);
+  const out = [];
+  for (let i = 0; i < n; i++) if (key[i] >= from) out.push(i);
+  return Uint32Array.from(out);
+}
+
+/**
+ * Count the stars in tiles spread over the image: pixels that are the highest for two
+ * pixels around, well above their surroundings (the ring STAR_RING pixels out), not alone
+ * in that (a hot pixel is), and well on the way down by STAR_INNER pixels out, as a knot of
+ * nebulosity is not. Returns { count, area (pixels searched), density (stars to the
+ * megapixel), present }.
+ */
+function findStars(image) {
+  const { width, height, channels, data } = image;
+  const pixels = width * height;
+  const size = Math.min(STAR_TILE, Math.floor(width / STAR_GRID), Math.floor(height / STAR_GRID));
+  const none = { count: 0, area: 0, density: 0, present: false };
+  if (size < 4 * STAR_EDGE) return none;
+  const tile = new Float32Array(size * size);
+  const steps = new Float32Array(size * (size - 1));
+  const ringAt = (radius) => Array.from({ length: 12 }, (_, k) => {
+    const angle = (k * Math.PI) / 6;
+    return Math.round(radius * Math.sin(angle)) * size + Math.round(radius * Math.cos(angle));
+  });
+  const outer = ringAt(STAR_RING);
+  const inner = ringAt(STAR_INNER);
+  let count = 0;
+  let area = 0;
+  for (let ty = 0; ty < STAR_GRID; ty++) {
+    for (let tx = 0; tx < STAR_GRID; tx++) {
+      const x0 = Math.floor(((tx + 0.5) * width) / STAR_GRID - size / 2);
+      const y0 = Math.floor(((ty + 0.5) * height) / STAR_GRID - size / 2);
+      for (let y = 0; y < size; y++) {
+        const at = (y0 + y) * width + x0;
+        for (let x = 0; x < size; x++) {
+          let sum = 0;
+          for (let c = 0; c < channels; c++) sum += data[c * pixels + at + x];
+          tile[y * size + x] = sum / channels;
+        }
+      }
+      // The tile's noise, from the steps between neighbours: what is smooth cancels. A
+      // tile that is partly off the picture (pixels at 0, the border left by stacking) is
+      // passed over.
+      let k = 0;
+      let blank = 0;
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size - 1; x++) {
+          const here = tile[y * size + x];
+          if (!(here > 0)) blank++;
+          steps[k++] = Math.abs(tile[y * size + x + 1] - here);
+        }
+      }
+      if (blank > 0.01 * k) continue;
+      steps.sort();
+      const sigma = (1.4826 * steps[steps.length >> 1]) / Math.SQRT2;
+      if (!(sigma > 0)) continue;
+      area += (size - 2 * STAR_EDGE) ** 2;
+      const least = STAR_SIGMAS * sigma;
+      for (let y = STAR_EDGE; y < size - STAR_EDGE; y++) {
+        for (let x = STAR_EDGE; x < size - STAR_EDGE; x++) {
+          const here = y * size + x;
+          const v = tile[here];
+          // Cheap first: most pixels are nowhere near as far above their neighbours.
+          if (v - tile[here - STAR_RING] < least) continue;
+          let highest = true;
+          for (let dy = -2; dy <= 2 && highest; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              const other = here + dy * size + dx;
+              // Of a flat top (a star burnt out), the first pixel met stands for it.
+              if (other !== here && (other < here ? tile[other] >= v : tile[other] > v)) {
+                highest = false;
+                break;
+              }
+            }
+          }
+          if (!highest) continue;
+          let around = 0;
+          for (const offset of outer) around += tile[here + offset];
+          around /= outer.length;
+          const rise = v - around;
+          if (rise < least) continue;
+          const beside = (tile[here - 1] + tile[here + 1] + tile[here - size] + tile[here + size]) / 4 - around;
+          if (beside < 0.3 * rise) continue;
+          let near = 0;
+          for (const offset of inner) near += tile[here + offset];
+          if (near / inner.length - around > 0.75 * rise) continue;
+          count++;
+        }
+      }
+    }
+  }
+  if (area === 0) return none;
+  const density = count / (area / 1e6);
+  return { count, area, density, present: density >= STARS_PRESENT };
+}
+
+function analyse(image) {
+  const { width, height, channels } = image;
+  const { n, raw, smooth } = takeSample(image);
+  const each = Array.from({ length: channels }, (_, c) => c);
+  const blur = Math.min(60, Math.max(2, Math.round(0.002 * Math.hypot(width, height))));
+  if (n < 64) {
+    // Nothing to measure: a picture that is all black.
+    return {
+      width, height, channels, empty: true, blur,
+      background: each.map(() => 0), noise: each.map(() => MIN_NOISE), floor: each.map(() => 0),
+      peak: each.map(() => 0), coverage: 0, skyless: false, faint: true, looksStretched: false,
+      stars: { count: 0, area: 0, density: 0, present: false }, probe: null,
+    };
+  }
+
+  const background = [];
+  const noise = [];
+  const floor = [];
+  const peak = [];
+  const smoothNoise = [];
+  let skyless = false;
+  const box = (2 * BOX + 1) ** 2;
+  for (let c = 0; c < channels; c++) {
+    const smoothSorted = Float64Array.from(smooth[c]).sort();
+    const rawSorted = Float64Array.from(raw[c]).sort();
+    noise.push(pixelNoise(raw[c], smooth[c], quantile(smoothSorted, 0.5), box));
+    let level = firstPeak(smoothSorted);
+    let spread = spreadBelow(smoothSorted, level);
+    if (spread > noise[c]) {
+      // Too wide to be sky: take the darkest of the picture instead.
+      skyless = true;
+      level = quantile(smoothSorted, DARKEST);
+      spread = spreadBelow(smoothSorted, level);
+    }
+    background.push(level);
+    // Surroundings are a mean of `box` pixels, and scatter less than one pixel by up to
+    // the root of that: less than that where the noise of neighbours goes together, as it
+    // does in a picture that has been resampled.
+    smoothNoise.push(Math.min(noise[c] / 2, Math.max(noise[c] / Math.sqrt(box), spread)));
+    floor.push(quantile(rawSorted, 0.001));
+    peak.push(quantile(rawSorted, 0.9999));
+  }
+
+  // How far each sample's surroundings stand above the background: channel by channel in
+  // sigmas, and for the pixel as a whole (the mean of its channels).
+  const signal = new Float64Array(n);
+  const least = each.map((c) => Math.max(OBJECT_SIGMAS * smoothNoise[c], OBJECT_NOISE * noise[c]));
+  const leastWhole = Math.max((OBJECT_SIGMAS * Math.hypot(...smoothNoise)) / channels,
+    (OBJECT_NOISE * noise.reduce((sum, v) => sum + v, 0)) / channels);
+  const isBackground = [];
+  const isObject = [];
+  const inChannel = each.map(() => []);
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    let furthest = 0;
+    let found = false;
+    for (let c = 0; c < channels; c++) {
+      const above = smooth[c][i] - background[c];
+      sum += above;
+      furthest = Math.max(furthest, Math.abs(above) / smoothNoise[c]);
+      if (above > least[c]) {
+        inChannel[c].push(i);
+        // One line alone is as much the object as all three together.
+        if (above > 1.5 * least[c]) found = true;
+      }
+    }
+    signal[i] = sum / channels;
+    if (furthest <= BACKGROUND_SIGMAS) isBackground.push(i);
+    if (found || signal[i] > leastWhole) isObject.push(i);
+  }
+  const coverage = isObject.length / n;
+  const faint = coverage < MIN_OBJECT;
+  const object = faint ? brightest(signal, n, STAND_IN) : Uint32Array.from(isObject);
+  const channelObject = each.map((c) => (inChannel[c].length < MIN_OBJECT * n
+    ? brightest(smooth[c], n, STAND_IN)
+    : Uint32Array.from(inChannel[c])));
+
+  // The pixels to follow, gathered into one small set of planes: the background, then
+  // each part of the object for the pixel as a whole, then for each channel.
+  const groups = [];
+  const all = Uint32Array.from({ length: n }, (_, i) => i);
+  const sky = isBackground.length >= MIN_BAND ? Uint32Array.from(isBackground) : all;
+  groups.push(band(sky, signal, ranked(sky, signal), [0, 1], BACKGROUND_SIZE));
+  const parts = Object.keys(PARTS);
+  const order = ranked(object, signal);
+  for (const part of parts) groups.push(band(object, signal, order, PARTS[part], SET_SIZE));
+  for (let c = 0; c < channels; c++) {
+    const channelOrder = ranked(channelObject[c], smooth[c]);
+    for (const part of parts) groups.push(band(channelObject[c], smooth[c], channelOrder, PARTS[part], SET_SIZE));
+  }
+  const total = groups.reduce((sum, group) => sum + group.length, 0);
+  const planes = each.map(() => new Float64Array(total));
+  const ranges = [];
+  let at = 0;
+  for (const group of groups) {
+    for (let c = 0; c < channels; c++) {
+      const plane = planes[c];
+      const source = raw[c];
+      for (let i = 0; i < group.length; i++) plane[at + i] = source[group[i]];
+    }
+    ranges.push([at, at + group.length]);
+    at += group.length;
+  }
+  const named = (first) => Object.fromEntries(parts.map((part, i) => [part, ranges[first + i]]));
+  const sets = {
+    background: ranges[0],
+    all: named(1),
+    channel: each.map((c) => named(1 + parts.length * (c + 1))),
+  };
+
+  return {
+    width,
+    height,
+    channels,
+    empty: false,
+    background,
+    noise,
+    floor,
+    peak,
+    coverage,
+    /** There is no sky to be found: the darkest of the picture stands for the background. */
+    skyless,
+    /** Too little stands out from the background to measure: the sets are a stand-in. */
+    faint,
+    /** The background is too bright for data that has not been stretched. */
+    looksStretched: Math.max(...background) > 0.08,
+    stars: findStars(image),
+    /** A blur, in image pixels, that softens a mask without losing its shape. */
+    blur,
+    /** The pixels to follow: their values per channel, and where each set of them is. */
+    probe: { n: total, planes, sets },
+  };
+}

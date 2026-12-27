@@ -186,8 +186,22 @@ body {
   pointer-events: none;
 }
 
+/* While the key is held that makes a drag a rectangle to zoom into (see viewer.js). */
+.has-image .viewport.zoom-ready #canvas {
+  cursor: crosshair;
+}
+
 .has-image #canvas.panning {
   cursor: grabbing;
+}
+
+/* The rectangle as it is dragged out. */
+.zoom-box {
+  position: absolute;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
 }
 
 .empty-state,
@@ -1179,4 +1193,109 @@ button.layer-title {
 
 .mask-badge:hover {
   background: var(--surface-hover);
+}
+
+/* --- Generate stack dialog -------------------------------------------------- */
+
+/* Floats over a corner of the picture, which stays in reach behind it. */
+.generate-dialog {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 20;
+  width: 320px;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 24px);
+  margin: 0;
+  padding: 12px;
+  overflow-y: auto;
+  background: #2d2d2d;
+  border: 1px solid #484848;
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.55);
+  color: var(--text);
+}
+
+.generate-dialog[open] {
+  display: grid;
+  gap: 10px;
+}
+
+.generate-dialog h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dialog-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.dialog-note.warning-note {
+  color: var(--text);
+}
+
+.dialog-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.dialog-label {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+/* The choices of a row share its width, each by the length of its name. */
+.channel-select.choice button {
+  flex: 1 1 auto;
+  height: 20px;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.channel-select.choice button:hover:not([aria-pressed="true"]) {
+  color: var(--text);
+}
+
+/* Names that are long have the row to themselves, under its label. */
+.dialog-row.wide {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+}
+
+.generate-dialog:focus {
+  outline: none;
+}
+
+.dialog-buttons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.dialog-count {
+  flex: 1;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  text-align: center;
+}
+
+.button.primary {
+  background: var(--surface-active);
+  border-color: var(--text-faint);
+}
+
+.button.primary:hover:not(:disabled) {
+  background: #565656;
+}
+
+/* While a stack is being generated the panel shows it, but is out of reach. */
+.panel[inert] {
+  opacity: 0.6;
 }

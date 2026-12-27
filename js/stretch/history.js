@@ -3,6 +3,10 @@
 // The stack changes many times during one gesture (every frame of a drag), so steps are
 // recorded when a gesture ends: on commit(), which the page calls when the pointer is
 // released, or after a short pause in changes made any other way.
+//
+// Something that tries out one stack after another, to be kept or dropped as a whole (the
+// stack generator's dialog), suspends all of this while it does: whatever the stack has
+// become when it resumes is a single step, or none if it is back where it was.
 
 const PAUSE = 500; // milliseconds without a change before it is recorded as a step
 const LIMIT = 200; // steps kept
@@ -22,10 +26,11 @@ export class History {
     this.future = [];
     this.holding = false; // a pointer is down: the gesture is still going on
     this.restoring = false;
+    this.suspended = false; // changes are being tried out: none is a step
     this.timer = 0;
     this.present = this.capture();
     stack.subscribe(() => {
-      if (this.restoring) return;
+      if (this.restoring || this.suspended) return;
       clearTimeout(this.timer);
       if (!this.holding) this.timer = setTimeout(() => this.commit(), PAUSE);
     });
@@ -37,10 +42,12 @@ export class History {
   }
 
   get canUndo() {
+    if (this.suspended) return false;
     return this.past.length > 0 || significant(this.stack.layers) !== this.present.key;
   }
 
   get canRedo() {
+    if (this.suspended) return false;
     return this.future.length > 0 && significant(this.stack.layers) === this.present.key;
   }
 
@@ -62,9 +69,27 @@ export class History {
     this.holding = holding;
   }
 
+  /**
+   * Stop recording: what has changed up to now is a step, and nothing after it is, nor
+   * can anything be undone, until resume().
+   */
+  suspend() {
+    this.commit();
+    this.suspended = true;
+    this.onChange();
+  }
+
+  /** Record again. The stack as it is now is one step on from where it was suspended. */
+  resume() {
+    this.suspended = false;
+    this.commit();
+    this.onChange();
+  }
+
   /** Record the stack as a new step if it has changed since the last one. */
   commit() {
     clearTimeout(this.timer);
+    if (this.suspended) return;
     const now = this.capture();
     if (now.key === this.present.key) {
       this.present = now; // keeps what is not significant up to date
@@ -78,6 +103,7 @@ export class History {
   }
 
   undo() {
+    if (this.suspended) return;
     this.commit();
     if (this.past.length === 0) return;
     this.future.push(this.present);
@@ -85,6 +111,7 @@ export class History {
   }
 
   redo() {
+    if (this.suspended) return;
     this.commit();
     if (this.future.length === 0) return;
     this.past.push(this.present);

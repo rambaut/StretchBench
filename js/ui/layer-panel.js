@@ -113,6 +113,8 @@ export class LayerPanel {
     this.redoButton = icon('', 'Redo', () => history.redo());
     this.redoButton.append(lineIcon(UNDO_PATH, true));
     this.moreButton = icon('⋯', 'Stack actions', () => openMenu(this.moreButton, [
+      { label: 'Generate stack…', action: actions.generateStack, disabled: !this.ready },
+      { separator: true },
       { label: 'Save stack…', action: actions.saveStack, disabled: stack.layers.length === 0 },
       { label: 'Load stack…', action: actions.loadStack },
       { separator: true },

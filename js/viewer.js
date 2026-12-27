@@ -15,6 +15,12 @@ import {
 const BACKGROUND = [0.086, 0.086, 0.086]; // matches --canvas in style.css
 const MAX_SCALE = 64;
 const CLICK_SLOP = 4; // CSS pixels the pointer may travel and still count as a click
+// The key that, held down, makes a drag on the image a rectangle to zoom into in place of
+// a pan: Command on a Mac, where Control and a click is a right click, and Control elsewhere.
+const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+export const ZOOM_KEY = MAC
+  ? { held: 'metaKey', key: 'Meta', label: '⌘' }
+  : { held: 'ctrlKey', key: 'Control', label: 'Ctrl+' };
 const FIT_MARGIN = 16; // CSS pixels kept clear around a fitted image
 const ZOOM_STEPS = [
   1 / 64, 1 / 48, 1 / 32, 1 / 24, 1 / 16, 1 / 12, 1 / 8, 1 / 6, 1 / 4, 1 / 3, 1 / 2, 2 / 3,
@@ -434,6 +440,22 @@ export class Viewer {
     view.cx += dx / view.scale - dx / next;
     view.cy += dy / view.scale - dy / next;
     view.scale = next;
+    this.fitted = false;
+    this.viewChanged();
+  }
+
+  /** Zoom so that the rectangle between two points of the image, in its pixels, fills the window. */
+  zoomToRect(a, b) {
+    if (!this.image) return;
+    const width = Math.abs(b.x - a.x);
+    const height = Math.abs(b.y - a.y);
+    if (!(width > 0 && height > 0)) return;
+    const scale = Math.min(this.canvas.width / width, this.canvas.height / height);
+    this.view = {
+      cx: (a.x + b.x) / 2,
+      cy: (a.y + b.y) / 2,
+      scale: Math.min(MAX_SCALE, Math.max(this.minScale(), scale)),
+    };
     this.fitted = false;
     this.viewChanged();
   }
@@ -982,20 +1004,73 @@ export class Viewer {
     this.onHover(inside ? { x, y } : null);
   }
 
+  /** Draw the rectangle that is being dragged out to zoom into, over the picture. */
+  showZoomBox() {
+    // The canvas fills the element that both are placed in.
+    const rect = this.canvas.getBoundingClientRect();
+    const [[x0, y0], [x1, y1]] = this.zoomBox;
+    Object.assign(this.zoomBoxElement.style, {
+      left: `${Math.min(x0, x1) - rect.left}px`,
+      top: `${Math.min(y0, y1) - rect.top}px`,
+      width: `${Math.abs(x1 - x0)}px`,
+      height: `${Math.abs(y1 - y0)}px`,
+    });
+    this.zoomBoxElement.hidden = false;
+  }
+
+  /** Put an end to dragging out a rectangle. Returns its corners on the page, or null if there was none. */
+  endZoomBox() {
+    const box = this.zoomBox;
+    this.zoomBox = null;
+    this.zoomBoxElement.hidden = true;
+    return box;
+  }
+
+  /** Give up a rectangle that is being dragged out to zoom into. Returns whether there was one. */
+  cancelZoomBox() {
+    return this.endZoomBox() !== null;
+  }
+
   bindEvents() {
     const canvas = this.canvas;
     let drag = null;
     let pressed = null; // where the pointer went down, until it strays too far to be a click
     let usedClick = -Infinity; // when a click was last put to use
+    // A drag with ZOOM_KEY held draws a rectangle, and the view zooms to it on release.
+    this.zoomBox = null; // its two corners on the page, while it is being dragged out
+    this.zoomBoxElement = document.createElement('div');
+    this.zoomBoxElement.className = 'zoom-box';
+    this.zoomBoxElement.hidden = true;
+    canvas.after(this.zoomBoxElement);
+    /** Where on the page the pointer is, kept to the canvas. */
+    const within = (event) => {
+      const rect = canvas.getBoundingClientRect();
+      return [
+        Math.min(rect.right, Math.max(rect.left, event.clientX)),
+        Math.min(rect.bottom, Math.max(rect.top, event.clientY)),
+      ];
+    };
 
     canvas.addEventListener('pointerdown', (event) => {
       if (!this.image || event.button !== 0) return;
       canvas.setPointerCapture(event.pointerId);
+      if (event[ZOOM_KEY.held]) {
+        // Neither a pan nor a click.
+        this.zoomBox = [within(event), within(event)];
+        this.showZoomBox();
+        return;
+      }
       drag = this.pointerPosition(event);
       pressed = [event.clientX, event.clientY];
       canvas.classList.add('panning');
     });
     canvas.addEventListener('pointermove', (event) => {
+      if (this.zoomBox) {
+        this.zoomBox[1] = within(event);
+        this.showZoomBox();
+        this.reportHover(event);
+        return;
+      }
       if (pressed && Math.hypot(event.clientX - pressed[0], event.clientY - pressed[1]) > CLICK_SLOP) {
         pressed = null;
       }
@@ -1015,13 +1090,25 @@ export class Viewer {
       canvas.classList.remove('panning');
     };
     canvas.addEventListener('pointerup', (event) => {
+      const box = this.endZoomBox();
+      if (box) {
+        const [[x0, y0], [x1, y1]] = box;
+        // A rectangle too small to see was not meant as one.
+        if (this.image && Math.abs(x1 - x0) > CLICK_SLOP && Math.abs(y1 - y0) > CLICK_SLOP) {
+          this.zoomToRect(this.clientToImage(x0, y0), this.clientToImage(x1, y1));
+        }
+        return;
+      }
       const clicked = pressed && this.image;
       endDrag();
       if (clicked && this.onClick(this.clientToImage(event.clientX, event.clientY))) {
         usedClick = event.timeStamp;
       }
     });
-    canvas.addEventListener('pointercancel', endDrag);
+    canvas.addEventListener('pointercancel', () => {
+      endDrag();
+      this.endZoomBox();
+    });
     canvas.addEventListener('pointerleave', () => this.onHover(null));
 
     canvas.addEventListener('wheel', (event) => {

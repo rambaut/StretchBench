@@ -1,4 +1,4 @@
-import { Viewer } from './viewer.js';
+import { Viewer, ZOOM_KEY } from './viewer.js';
 import { loadImage } from './io/load.js';
 import { chooseSaveTarget } from './io/save.js';
 import { Stack } from './stretch/stack.js';
@@ -9,6 +9,7 @@ import { parseStack, serialiseStack } from './stretch/serialise.js';
 import { levels } from './stretch/types/levels.js';
 import { EXPORT_FORMATS, exportImage } from './export/export.js';
 import { LayerPanel } from './ui/layer-panel.js';
+import { GenerateDialog } from './ui/generate-dialog.js';
 import { SampleOverlay } from './ui/sample-overlay.js';
 import { openMenu } from './ui/menu.js';
 import { formatSample, formatZoom } from './format.js';
@@ -18,6 +19,8 @@ const $ = (id) => document.getElementById(id);
 const els = {
   viewport: $('viewport'),
   canvas: $('canvas'),
+  panel: document.querySelector('.panel'),
+  openButton: $('open-button'),
   fileInput: $('file-input'),
   stackInput: $('stack-input'),
   exportButton: $('export-button'),
@@ -78,10 +81,30 @@ const panel = new LayerPanel($('layers-section'), {
   overlay,
   sync,
   showMask,
-  actions: { saveStack, loadStack: () => els.stackInput.click() },
+  actions: { saveStack, loadStack: () => els.stackInput.click(), generateStack: () => generator.open() },
   tools: $('stack-tools'),
   results: $('results-section'),
 });
+
+// The dialog that makes a stack for the image. While it is open the stack is its own: the
+// panel is out of reach, and so is anything that would take the image away from under it.
+const generator = new GenerateDialog($('generate-dialog'), {
+  stack,
+  history,
+  image: () => state.image,
+  onOpen: () => {
+    panel.showMask(null);
+    overlay?.stopPlacing();
+    setBusy(true);
+  },
+  onClose: () => setBusy(false),
+});
+
+function setBusy(busy) {
+  els.panel.inert = busy;
+  els.openButton.disabled = busy;
+  els.exportButton.disabled = busy || !state.image || exporting;
+}
 
 /** Show the mask of a mask layer in place of the picture, or (null) the picture again. */
 function showMask(layer) {
@@ -164,8 +187,10 @@ async function loadStackFile(file) {
     } catch {
       throw new Error('It is not a StretchBench stack file');
     }
+    const layers = parseStack(data, state.image.channels);
+    generator.cancel(); // the file's stack takes the place of one being generated
     history.commit();
-    stack.load(parseStack(data, state.image.channels));
+    stack.load(layers);
     history.commit();
   } catch (error) {
     showError(`Could not load ${file.name}. ${error.message}.`);
@@ -178,7 +203,7 @@ let exporting = false;
 
 /** Save the stretched image in one of EXPORT_FORMATS. */
 async function exportAs(format) {
-  if (!state.image || exporting) return;
+  if (!state.image || exporting || generator.isOpen) return;
   hideError();
   const { image } = state;
   sync();
@@ -198,7 +223,7 @@ async function exportAs(format) {
     showError(`Could not export the image. ${error.message}.`);
   } finally {
     exporting = false;
-    els.exportButton.disabled = !state.image;
+    els.exportButton.disabled = !state.image || generator.isOpen;
     hideLoading();
   }
 }
@@ -210,6 +235,7 @@ let loadId = 0;
 /** Open an image; `source` supplies its File or Blob. */
 async function open(name, source) {
   if (!viewer) return;
+  generator.cancel(); // a stack being generated is for the image that is on its way out
   const id = ++loadId;
   const current = () => id === loadId;
   hideError();
@@ -381,7 +407,7 @@ function renderStats(image) {
 
 // --- Events -----------------------------------------------------------------
 
-$('open-button').addEventListener('click', () => els.fileInput.click());
+els.openButton.addEventListener('click', () => els.fileInput.click());
 els.fileInput.addEventListener('change', () => {
   const [file] = els.fileInput.files;
   els.fileInput.value = ''; // allow re-opening the same file
@@ -397,6 +423,13 @@ els.stackInput.addEventListener('change', () => {
   if (file) loadStackFile(file);
 });
 
+// Zooming has keys, with the command key or without (see the key handler below), and a
+// drag of the viewer's own.
+$('zoom-in').title = `Zoom in (${ZOOM_KEY.label}= or +)`;
+$('zoom-out').title = `Zoom out (${ZOOM_KEY.label}− or −)`;
+$('zoom-fit').title = `Fit to window (${ZOOM_KEY.label}0 or 0)`;
+$('zoom-actual').title = `One image pixel per screen pixel (${ZOOM_KEY.label}1 or 1)`;
+$('zoom-level').title = `Hold ${ZOOM_KEY.label.replace('+', '')} and drag a rectangle on the image to zoom into it`;
 $('zoom-in').addEventListener('click', () => viewer.zoomIn());
 $('zoom-out').addEventListener('click', () => viewer.zoomOut());
 $('zoom-fit').addEventListener('click', () => viewer.fit());
@@ -433,11 +466,38 @@ window.addEventListener('drop', (event) => {
   else openFile(file);
 });
 
+/** Zoom as a key asks: in, out, to fit, or to actual size. Returns whether the key asks for any of them. */
+function zoomByKey(key) {
+  switch (key) {
+    case '+': case '=': viewer.zoomIn(); return true;
+    case '-': case '_': viewer.zoomOut(); return true;
+    case '0': viewer.fit(); return true;
+    case '1': viewer.actualSize(); return true;
+    default: return false;
+  }
+}
+
+// While the key that makes a drag a rectangle to zoom into is held, the pointer says so.
+const zoomReady = (ready) => els.viewport.classList.toggle('zoom-ready', ready);
+window.addEventListener('keyup', (event) => {
+  if (event.key === ZOOM_KEY.key) zoomReady(false);
+});
+window.addEventListener('blur', () => zoomReady(false));
+
 window.addEventListener('keydown', (event) => {
-  // Escape puts an end to placing samples, or to looking at a mask, wherever the focus is.
-  if (event.key === 'Escape' && (overlay?.stopPlacing() || panel.showMask(null))) return;
+  if (event.key === ZOOM_KEY.key) zoomReady(true);
+  // Escape puts an end to dragging out a rectangle to zoom into, to generating a stack, to
+  // placing samples, or to looking at a mask, wherever the focus is.
+  if (event.key === 'Escape'
+    && (viewer?.cancelZoomBox() || generator.escape(event) || overlay?.stopPlacing() || panel.showMask(null))) return;
   const key = event.key.toLowerCase();
   const command = (event.metaKey || event.ctrlKey) && !event.altKey;
+  // Zooming with the command key is not typing, so it works from a text field too, and it
+  // is the picture that zooms, not the page.
+  if (command && viewer && zoomByKey(event.key)) {
+    event.preventDefault();
+    return;
+  }
   // In a text field keys belong to the text, except that undo and redo act on the stack
   // unless something has been typed there and not yet entered.
   const field = event.target.closest?.('input[type="text"], input[type="number"], textarea, select');
@@ -452,18 +512,14 @@ window.addEventListener('keydown', (event) => {
     return;
   }
   if (!viewer || event.metaKey || event.ctrlKey || event.altKey) return;
-  switch (event.key) {
-    case '0': case 'f': viewer.fit(); break;
-    case '1': viewer.actualSize(); break;
-    case '+': case '=': viewer.zoomIn(); break;
-    case '-': case '_': viewer.zoomOut(); break;
-    default: return;
-  }
+  // The same keys by themselves, and F to fit.
+  if (key === 'f') viewer.fit();
+  else if (!zoomByKey(event.key)) return;
   event.preventDefault();
 });
 
 // For the browser console, and for automated checks.
-window.stretchbench = { viewer, stack, pipeline, history, state, sync };
+window.stretchbench = { viewer, stack, pipeline, history, state, sync, generator };
 
 // `?file=<url>` opens an image served alongside the app, which is handy during development.
 const requested = query.get('file');
