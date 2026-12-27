@@ -103,12 +103,18 @@ const limit = (v) => (v > -LIMIT ? (v < LIMIT ? v : LIMIT) : v <= -LIMIT ? -LIMI
  * gives these pixels (an array of n, which is left as it is): its own, before it is
  * combined with any mask above. A mask whose weights are not given is taken without its
  * blur.
+ *
+ * Pixels are brought within 0 to 1 first, as those of an image are. `open` says that these
+ * are instead as operations that clip softly have left them, and are to be taken as they
+ * are: the operations then carry on from where those left off.
  */
-export function applyOps(ops, planes, n, blurred = []) {
-  for (const plane of planes) {
-    for (let i = 0; i < n; i++) {
-      const x = plane[i];
-      plane[i] = x > 0 ? (x < 1 ? x : 1) : 0; // also maps NaN to 0
+export function applyOps(ops, planes, n, blurred = [], open = false) {
+  if (!open) {
+    for (const plane of planes) {
+      for (let i = 0; i < n; i++) {
+        const x = plane[i];
+        plane[i] = x > 0 ? (x < 1 ? x : 1) : 0; // also maps NaN to 0
+      }
     }
   }
   let mask = null; // the weight of each pixel, or null while there is no mask

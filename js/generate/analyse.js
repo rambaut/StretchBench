@@ -24,11 +24,15 @@
 //   stars       whether the picture has stars in it: small, sharp peaks are counted in
 //               tiles spread over the frame.
 //   core        the brightest part of the picture that is wider than a star, such as the
-//               middle of a galaxy: where it is and how bright. Its pixels are a set to
-//               follow too.
+//               middle of a galaxy or of a bright nebula: where it is and how bright. Its
+//               pixels are a set to follow too.
+//   top         per channel, the brightest that the data gets: 1 where anything is burnt
+//               out, which stars often are.
 //
 // Nothing here touches the page: it is given an image as loaded (see io/load.js) and
 // returns numbers.
+
+import { ONE, ZERO, computeHistograms, nodeValue } from '../stretch/domain.js';
 
 const SAMPLE_COUNT = 1 << 17;
 const BOX = 3; // the surroundings of a sample are the (2 × BOX + 1)² pixels about it
@@ -77,13 +81,35 @@ const STAR_INNER = 3; // and at which it must be well on the way
 const STARS_PRESENT = 40;
 
 const CORE_BLOCK = 32; // pixels each way: wider than a star that is not burnt out
-const CORE_FINER = [8, 4]; // the blocks by which the brightest part of that block is closed in on
-const CORE_PEAK = 4; // the pixels of the last block that are taken for the peak: its brightest
+const CORE_FINER = 8; // the blocks by which the brightest part of that block is closed in on
 const CORE_TRIES = 8; // the brightest places to try
-/** From here up a peak is burnt out: a star, or a core with nothing left in it to keep. */
+/** From here up a block is burnt out: a star, or a core with nothing left in it to keep. */
 const CORE_BURNT = 0.95;
 /** Sigmas of noise above the background that a core must reach. */
 const CORE_SIGMAS = 20;
+/**
+ * What tells a core from a star and the glow about it. A core is wide if the blocks around
+ * its brightest hold up this share of how far that one stands above the background
+ * (CORE_WIDE). A star whose glow fills a block is burnt out, and its glow is gone a block
+ * away: so something that is not wide, with a pixel burnt out in it, is a star. And a wide
+ * core may have stars in front of it: within it a peak is taken for one unless the smaller
+ * blocks around it hold up this share of how far it stands above the block it is in
+ * (CORE_HELD).
+ */
+const CORE_WIDE = 0.22;
+const CORE_HELD = 0.07;
+/**
+ * A core that has a peak (the nucleus of a galaxy) is taken by its peak: the brightest
+ * few pixels (CORE_PEAK) of the brightest block of CORE_PEAK_BLOCK pixels about it, of
+ * which the middle one is taken, so that one bad pixel is not the peak. But not a peak
+ * that is more than CORE_PEAKED times as bright as what it stands in: that is a star.
+ */
+const CORE_PEAK_BLOCK = 4;
+const CORE_PEAK = 4;
+const CORE_PEAKED = 2.5;
+
+/** The pixels that must reach a level for it to be the top of the data: fewer are flaws. */
+const TOP_PIXELS = 3;
 
 const cache = new WeakMap();
 
@@ -363,18 +389,39 @@ function findStars(image) {
 }
 
 /**
- * The brightest part of the image that is wider than a star: the middle of a galaxy, say.
- * The image is taken in blocks of CORE_BLOCK pixels, each by the median of its pixels,
- * which a star does not move unless it is bright enough to be burnt out. The brightest
- * block that stands above its neighbours is closed in on by smaller blocks, down to the
- * few pixels of the peak. `sky` and `sigma` are the level and the noise of the
- * background. A pixel counts by its highest channel, which is the one that reaches white
- * first.
+ * The brightest that the data of each channel gets: the level that TOP_PIXELS pixels reach
+ * (the upper end of the histogram's cell).
+ */
+function dataTop(image) {
+  const { width, height, channels, data } = image;
+  const histograms = image.histograms ?? computeHistograms(data, width * height, channels);
+  return histograms.map((histogram) => {
+    let count = 0;
+    for (let cell = ONE - 1; cell >= ZERO; cell--) {
+      count += histogram[cell];
+      if (count >= TOP_PIXELS) return nodeValue(cell + 1);
+    }
+    return 0;
+  });
+}
+
+/**
+ * The brightest part of the image that is wider than a star: the middle of a galaxy, or of
+ * a bright nebula. The image is taken in blocks of CORE_BLOCK pixels, each by the median
+ * of its pixels, which a star does not move unless it is bright enough to be burnt out.
+ * The brightest block that stands above its neighbours, and is not the glow of a star
+ * that is burnt out (see CORE_WIDE), is the core. It is closed in on by smaller blocks: the
+ * brightest within or beside it that is not a star either, which is one that is the
+ * brightest of its own neighbours (the glow of a star is brighter still towards the
+ * star), is not burnt out, and whose neighbours hold up. The level of the core is that of
+ * its peak there (see CORE_PEAKED), or else of that smaller block, or if there is none
+ * (stars are all that stands out of it) of the block itself. `sky` and `sigma` are the
+ * level and the noise of the background. A pixel counts by its highest channel, which is
+ * the one that reaches white first.
  *
- * Returns { x, y (the middle of the peak), level (of the peak: the brightest few pixels of
- * the last block, of which the middle one is taken, so that one bad pixel is not the
- * peak), around (the level of the block it is in), pixels (the peak's, as indices into a
- * channel) }, or null if there is none.
+ * Returns { x, y (the middle of it), level, around (the level of the block it is in),
+ * pixels (those that the level is the median of, as indices into a channel) }, or null if
+ * there is none.
  */
 function findCore(image, sky, sigma) {
   const { width, height, channels, data } = image;
@@ -391,6 +438,15 @@ function findCore(image, sky, sigma) {
     }
     return v > 0 ? v : 0; // also maps NaN to 0
   };
+  /** The pixels of a block that it is judged by: a grid of them. */
+  const gridOf = (x0, y0, size) => {
+    const step = Math.max(1, Math.round(size / 6));
+    const out = [];
+    for (let y = y0; y < y0 + size; y += step) {
+      for (let x = x0; x < x0 + size; x += step) out.push(y * width + x);
+    }
+    return out;
+  };
   /** The median of a block, from a grid of its pixels. */
   const median = (x0, y0, size) => {
     const step = Math.max(1, Math.round(size / 6));
@@ -400,64 +456,109 @@ function findCore(image, sky, sigma) {
     }
     return scratch.subarray(0, k).sort()[k >> 1];
   };
+  /**
+   * The middle of the eight values around place (i, j) of a map `side` wide, or -1 if one
+   * of them is higher than the place itself (or as high, and met before it).
+   */
+  const ring = new Float32Array(8);
+  const around = (map, side, i, j) => {
+    const here = j * side + i;
+    const v = map[here];
+    let k = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const other = here + dy * side + dx;
+        if (other === here) continue;
+        if (other < here ? map[other] >= v : map[other] > v) return -1;
+        ring[k++] = map[other];
+      }
+    }
+    ring.sort();
+    return (ring[3] + ring[4]) / 2;
+  };
   const blocks = new Float32Array(across * down);
   for (let by = 0; by < down; by++) {
     for (let bx = 0; bx < across; bx++) blocks[by * across + bx] = median(bx * CORE_BLOCK, by * CORE_BLOCK, CORE_BLOCK);
   }
-  // The blocks that stand above the background and are no lower than any neighbour: the
-  // glow about a bright star is brighter still towards the star, so is passed over.
-  const least = sky + 3 * sigma;
+  // The blocks that stand far enough above the background and are no lower than any
+  // neighbour, with what is around each.
+  const least = sky + CORE_SIGMAS * sigma;
   const peaks = [];
   for (let by = 1; by < down - 1; by++) {
     for (let bx = 1; bx < across - 1; bx++) {
-      const here = by * across + bx;
-      const v = blocks[here];
-      if (!(v > least)) continue;
-      let highest = true;
-      for (let dy = -1; dy <= 1 && highest; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const other = here + dy * across + dx;
-          if (other !== here && (other < here ? blocks[other] >= v : blocks[other] > v)) {
-            highest = false;
+      if (!(blocks[by * across + bx] > least)) continue;
+      const held = around(blocks, across, bx, by);
+      if (held >= 0) peaks.push({ bx, by, level: blocks[by * across + bx], held });
+    }
+  }
+  peaks.sort((a, b) => b.level - a.level);
+  const side = (3 * CORE_BLOCK) / CORE_FINER;
+  const fine = new Float32Array(side * side);
+  for (const { bx, by, level, held } of peaks.slice(0, CORE_TRIES)) {
+    // Burnt out for the width of a block: nothing to keep.
+    if (level >= CORE_BURNT) continue;
+    const x0 = (bx - 1) * CORE_BLOCK;
+    const y0 = (by - 1) * CORE_BLOCK;
+    for (let j = 0; j < side; j++) {
+      for (let i = 0; i < side; i++) fine[j * side + i] = median(x0 + i * CORE_FINER, y0 + j * CORE_FINER, CORE_FINER);
+    }
+    // The glow of a star: something here is burnt out, and it is not wide.
+    const wide = held - sky >= CORE_WIDE * (level - sky);
+    if (!wide) {
+      let burnt = false;
+      for (let y = y0; y < y0 + 3 * CORE_BLOCK && !burnt; y++) {
+        for (let x = x0; x < x0 + 3 * CORE_BLOCK; x++) {
+          if (valueAt(y * width + x) >= CORE_BURNT) {
+            burnt = true;
             break;
           }
         }
       }
-      if (highest) peaks.push(here);
+      if (burnt) continue;
     }
-  }
-  peaks.sort((a, b) => blocks[b] - blocks[a]);
-  for (const block of peaks.slice(0, CORE_TRIES)) {
-    let x = (block % across) * CORE_BLOCK;
-    let y = Math.floor(block / across) * CORE_BLOCK;
-    let size = CORE_BLOCK;
-    for (const finer of CORE_FINER) {
-      // The brightest smaller block in or beside the one found so far.
-      const x0 = Math.max(0, x - size);
-      const y0 = Math.max(0, y - size);
-      const x1 = Math.min(width, x + 2 * size) - finer;
-      const y1 = Math.min(height, y + 2 * size) - finer;
-      let best = -1;
-      for (let yy = y0; yy <= y1; yy += finer) {
-        for (let xx = x0; xx <= x1; xx += finer) {
-          const v = median(xx, yy, finer);
-          if (v > best) {
-            best = v;
-            x = xx;
-            y = yy;
-          }
+    let best = -1;
+    for (let j = 1; j < side - 1; j++) {
+      for (let i = 1; i < side - 1; i++) {
+        const v = fine[j * side + i];
+        if (v >= CORE_BURNT || v <= (best < 0 ? level : fine[best])) continue;
+        const about = around(fine, side, i, j);
+        // In a wide core a peak may be a star in front of it: the test is for that.
+        if (about >= 0 && (!wide || about - level >= CORE_HELD * (v - level))) best = j * side + i;
+      }
+    }
+    if (best < 0) {
+      return {
+        x: (bx + 0.5) * CORE_BLOCK, y: (by + 0.5) * CORE_BLOCK, level, around: level,
+        pixels: gridOf(bx * CORE_BLOCK, by * CORE_BLOCK, CORE_BLOCK),
+      };
+    }
+    const x = x0 + (best % side) * CORE_FINER;
+    const y = y0 + Math.floor(best / side) * CORE_FINER;
+    // The peak: the brightest pixels of the brightest small block in or beside that one.
+    let px = x;
+    let py = y;
+    let highest = -1;
+    for (let yy = y - CORE_FINER; yy <= y + 2 * CORE_FINER - CORE_PEAK_BLOCK; yy += CORE_PEAK_BLOCK) {
+      for (let xx = x - CORE_FINER; xx <= x + 2 * CORE_FINER - CORE_PEAK_BLOCK; xx += CORE_PEAK_BLOCK) {
+        const v = median(xx, yy, CORE_PEAK_BLOCK);
+        if (v > highest) {
+          highest = v;
+          px = xx;
+          py = yy;
         }
       }
-      size = finer;
     }
-    const members = [];
-    for (let yy = y; yy < y + size; yy++) {
-      for (let xx = x; xx < x + size; xx++) members.push(yy * width + xx);
+    const peak = gridOf(px, py, CORE_PEAK_BLOCK).sort((a, b) => valueAt(b) - valueAt(a)).slice(0, CORE_PEAK);
+    const top = valueAt(peak[CORE_PEAK >> 1]);
+    if (top < CORE_BURNT && top - sky <= CORE_PEAKED * (fine[best] - sky)) {
+      return {
+        x: px + CORE_PEAK_BLOCK / 2, y: py + CORE_PEAK_BLOCK / 2, level: top, around: level, pixels: peak,
+      };
     }
-    const peak = members.sort((a, b) => valueAt(b) - valueAt(a)).slice(0, CORE_PEAK);
-    const level = valueAt(peak[CORE_PEAK >> 1]);
-    if (level >= CORE_BURNT || level - sky < CORE_SIGMAS * sigma) continue;
-    return { x: x + size / 2, y: y + size / 2, level, around: blocks[block], pixels: peak };
+    return {
+      x: x + CORE_FINER / 2, y: y + CORE_FINER / 2, level: fine[best], around: level,
+      pixels: gridOf(x, y, CORE_FINER),
+    };
   }
   return null;
 }
@@ -472,8 +573,8 @@ function analyse(image) {
     return {
       width, height, channels, empty: true, blur,
       background: each.map(() => 0), noise: each.map(() => MIN_NOISE), floor: each.map(() => 0),
-      peak: each.map(() => 0), coverage: 0, skyless: false, faint: true, looksStretched: false,
-      stars: { count: 0, area: 0, density: 0, present: false }, core: null, probe: null,
+      peak: each.map(() => 0), top: each.map(() => 0), coverage: 0, skyless: false, faint: true,
+      looksStretched: false, stars: { count: 0, area: 0, density: 0, present: false }, core: null, probe: null,
     };
   }
 
@@ -582,7 +683,7 @@ function analyse(image) {
     background: ranges[0],
     all: named(1),
     channel: each.map((c) => named(1 + parts.length * (c + 1))),
-    /** The peak of the core, if there is one. */
+    /** The core, if there is one: the pixels that its level is the median of. */
     core: core ? [sampled, total] : null,
   };
 
@@ -595,6 +696,8 @@ function analyse(image) {
     noise,
     floor,
     peak,
+    /** The brightest that the data of each channel gets. */
+    top: dataTop(image),
     coverage,
     /** There is no sky to be found: the darkest of the picture stands for the background. */
     skyless,
