@@ -12,8 +12,8 @@
 //   weights  which luminance a luminance layer uses: 'rec709' or 'equal'
 //   clip     'hard' clips what the layer gives to [0, 1]; 'soft' keeps what is outside for
 //            the layers after it, and only the finished picture is clipped (see apply.js)
-// A layer may also have `note`: a line or two about what it is for, which is shown above
-// its card and changes nothing. The stack generator gives one to each layer it makes.
+// A layer may also have `note`: a few words about what it is for, which are shown above
+// its card and change nothing. The stack generator gives one to each layer it makes.
 // A layer of a type that measures the image also carries `measured` (see measure.js),
 // which follows from the rest and is not part of a snapshot. A Mask layer (types/mask.js)
 // changes nothing itself but decides where the layers after it act, until the next one or
